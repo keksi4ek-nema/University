@@ -27,6 +27,12 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
+      - name: Pre-compress GLB for faster transfer
+        run: |
+          if [ -f "./practice_of_educational_environment/model.glb" ]; then
+            gzip -9 -k -f "./practice_of_educational_environment/model.glb"
+          fi
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:

@@ -5,11 +5,147 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>3D Просмотр аудитории</title>
 
-  <!-- Three.js r132 (0.132.2) + GSAP — строго с одного CDN, без ES-модулей -->
-  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
+
+  <!-- Ранний параллельный старт загрузки модели (gzip + Cache API) до загрузки Three.js -->
+  <script>
+  (() => {
+    'use strict';
+    const MODEL_URL = './model.glb';
+    const GZ_URL = './model.glb.gz';
+    const CACHE_NAME = 'classroom-model-cache-v1';
+
+    let progressCb = null;
+    let lastProgress = { loaded: 0, total: 0, cached: false };
+
+    function emitProgress(loaded, total, cached) {
+      lastProgress = { loaded, total, cached: !!cached };
+      if (progressCb) progressCb(loaded, total, !!cached);
+    }
+
+    async function readStreamWithProgress(response, totalFallback) {
+      const total = Number(response.headers.get('content-length')) || totalFallback || 0;
+      if (!response.body || !response.body.getReader) {
+        const buf = await response.arrayBuffer();
+        emitProgress(buf.byteLength, buf.byteLength, false);
+        return buf;
+      }
+
+      const reader = response.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        emitProgress(loaded, total, false);
+      }
+
+      const out = new Uint8Array(loaded);
+      let offset = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], offset);
+        offset += chunks[i].byteLength;
+      }
+      return out.buffer;
+    }
+
+    async function maybeGunzip(buffer) {
+      const head = new Uint8Array(buffer, 0, Math.min(4, buffer.byteLength));
+      if (head[0] === 0x1f && head[1] === 0x8b) {
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('DecompressionStream недоступен');
+        }
+        const ds = new DecompressionStream('gzip');
+        const stream = new Response(buffer).body.pipeThrough(ds);
+        return await new Response(stream).arrayBuffer();
+      }
+      return buffer;
+    }
+
+    async function fetchModelBuffer() {
+      const canGunzip = typeof DecompressionStream !== 'undefined';
+      const candidates = canGunzip ? [GZ_URL, MODEL_URL] : [MODEL_URL];
+
+      let cache = null;
+      try {
+        if ('caches' in window) cache = await caches.open(CACHE_NAME);
+      } catch (_) {
+        cache = null;
+      }
+
+      let lastErr = null;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const url = candidates[i];
+        try {
+          let remoteTag = '';
+          let remoteLen = 0;
+          try {
+            const headRes = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+            if (!headRes.ok) continue;
+            remoteTag = headRes.headers.get('etag') || headRes.headers.get('last-modified') || '';
+            remoteLen = Number(headRes.headers.get('content-length')) || 0;
+          } catch (_) {
+            // Если HEAD не поддерживается — пробуем обычный GET ниже
+          }
+
+          if (cache) {
+            try {
+              const cachedRes = await cache.match(url);
+              if (cachedRes) {
+                const cachedTag = cachedRes.headers.get('etag') || cachedRes.headers.get('last-modified') || '';
+                const cachedLen = Number(cachedRes.headers.get('content-length')) || 0;
+                const matches = (remoteTag && cachedTag === remoteTag) || (!remoteTag && (!remoteLen || cachedLen === remoteLen));
+                if (matches) {
+                  emitProgress(1, 1, true);
+                  const cachedBuf = await cachedRes.arrayBuffer();
+                  return await maybeGunzip(cachedBuf);
+                }
+              }
+            } catch (_) {}
+          }
+
+          const res = await fetch(url, { cache: 'default', priority: 'high' });
+          if (!res.ok) continue;
+
+          const cloneForCache = cache ? res.clone() : null;
+          const rawBuf = await readStreamWithProgress(res, remoteLen);
+
+          if (cache && cloneForCache) {
+            cache.put(url, cloneForCache).catch(() => {});
+          }
+
+          return await maybeGunzip(rawBuf);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      throw lastErr || new Error('Не удалось загрузить ' + MODEL_URL);
+    }
+
+    window.__MODEL_PRELOAD = {
+      url: MODEL_URL,
+      promise: window.location.protocol === 'file:' ? null : fetchModelBuffer(),
+      onProgress(cb) {
+        progressCb = cb;
+        if (lastProgress.loaded > 0 || lastProgress.cached) {
+          cb(lastProgress.loaded, lastProgress.total, lastProgress.cached);
+        }
+      }
+    };
+  })();
+  </script>
+
+  <!-- Three.js r147 + GSAP — строго с одного CDN, параллельная загрузка через defer -->
+  <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
 
   <style>
     :root {
@@ -536,33 +672,33 @@
       <div class="control-group">
         <div class="control-label">
           <span>Экспозиция</span>
-          <span id="val-exposure" class="control-val">0.95</span>
+          <span id="val-exposure" class="control-val">0.92</span>
         </div>
-        <input id="slider-exposure" type="range" min="0.50" max="1.60" step="0.02" value="0.95" />
+        <input id="slider-exposure" type="range" min="0.50" max="1.60" step="0.02" value="0.92" />
       </div>
 
       <div class="control-group">
         <div class="control-label">
           <span>Солнечный свет (из окон)</span>
-          <span id="val-sun-intensity" class="control-val">1.35</span>
+          <span id="val-sun-intensity" class="control-val">0.95</span>
         </div>
-        <input id="slider-sun-intensity" type="range" min="0.00" max="3.00" step="0.05" value="1.35" />
+        <input id="slider-sun-intensity" type="range" min="0.00" max="3.00" step="0.05" value="0.95" />
       </div>
 
       <div class="control-group">
         <div class="control-label">
           <span>Направление солнца</span>
-          <span id="val-sun-azimuth" class="control-val">75°</span>
+          <span id="val-sun-azimuth" class="control-val">72°</span>
         </div>
-        <input id="slider-sun-azimuth" type="range" min="0" max="360" step="1" value="75" />
+        <input id="slider-sun-azimuth" type="range" min="0" max="360" step="1" value="72" />
       </div>
 
       <div class="control-group">
         <div class="control-label">
           <span>Высота солнца</span>
-          <span id="val-sun-elevation" class="control-val">32°</span>
+          <span id="val-sun-elevation" class="control-val">56°</span>
         </div>
-        <input id="slider-sun-elevation" type="range" min="8" max="80" step="1" value="32" />
+        <input id="slider-sun-elevation" type="range" min="8" max="80" step="1" value="56" />
       </div>
 
       <div class="control-group">
@@ -606,31 +742,20 @@
   </div>
 
   <script>
-  (() => {
+  window.addEventListener('DOMContentLoaded', () => {
     'use strict';
 
     /* =========================================================================
-       1. НАСТРОЙКИ МОДЕЛИ И ПРЕСЕТЫ КАМЕРЫ (ЛЕГКО КОРРЕКТИРОВАТЬ ВРУЧНУЮ)
+       1. НАСТРОЙКИ МОДЕЛИ И ПРЕСЕТЫ КАМЕРЫ
        ========================================================================= */
-
-    // Относительный путь к .glb файлу рядом с index.html в репозитории GitHub Pages.
-    // Замените 'model.glb' на точное имя вашего файла, если оно отличается.
     const MODEL_URL = './model.glb';
 
-    // 5 ракурсов, рассчитанных по центрированной геометрии аудитории (в метрах):
-    //   Комната Plane: X ∈ [-5.02, +5.02], Y ∈ [0.00, 3.65], Z ∈ [-8.75, +8.75]
-    //   Учебная доска Plane.002: у стены Z ≈ +8.74
-    //   Стол преподавателя Cube.005 / кресло Cube.006: X ≈ +2.96, Z ≈ +4.81
-    //   Столы студентов Cube.004: X ∈ [-4.46, +4.06], Z ∈ [-6.10, +4.27]
-    //
-    // Чтобы зафиксировать свои координаты вручную, измените position/target
-    // и поставьте autoFit: false у нужного ракурса.
     const CAMERA_PRESETS = {
       overview: {
         label: 'Общий план',
         hint: 'Обзор 360° из центра',
         position: [0.0, 2.50, -4.15],
-        target: [0.0, 2.481, -4.07], // Минимальная дистанция (~8 см) для вращения 360° вокруг себя
+        target: [0.0, 2.481, -4.07],
         autoFit: true
       },
       windowSide: {
@@ -663,16 +788,29 @@
       }
     };
 
-    // Базовые настройки света для светло-серого интерьера без пересветов и провалов
+    // Базовые настройки света: нейтральный потолочный офисный свет + мягкие тени
     const DEFAULT_LIGHTING = {
-      exposure: 0.95,
-      sunIntensity: 1.35,
-      sunAzimuth: 75,     // Будет автоматически подстроен под найденную оконную стену
-      sunElevation: 32,   // Угол, при котором лучи проходят через оконные проёмы внутрь
+      exposure: 0.92,
+      sunIntensity: 0.95,
+      sunAzimuth: 72,
+      sunElevation: 56,
       fillIntensity: 1.0,
       shadows: true,
       bgMode: 'dark'
     };
+
+    // Меши оболочки комнаты, которые принимают тени, но не перекрывают верхний свет
+    const SHELL_NO_CAST_SHADOW = new Set([
+      'baza',
+      'peregorodkas',
+      'lamps',
+      'Base',
+      'Base.002',
+      'Base.003',
+      'Cube.010',
+      'Cube.011',
+      'Cube.012'
+    ]);
 
     /* =========================================================================
        2. ПРОВЕРКА ЗАВИСИМОСТЕЙ И DOM-ЭЛЕМЕНТЫ
@@ -729,7 +867,6 @@
     };
     scene.background = BG_COLORS.dark;
 
-    // Параметры камеры адаптированы под работу внутри помещения
     const camera = new THREE.PerspectiveCamera(56, 1, 0.03, 150);
     camera.position.set(0, 1.62, 0);
 
@@ -744,20 +881,22 @@
     renderer.toneMappingExposure = DEFAULT_LIGHTING.exposure;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Статическая сцена: пересчитываем карты теней только при изменении света
+    renderer.shadowMap.autoUpdate = false;
     dom.viewport.appendChild(renderer.domElement);
 
-    // Локальная процедурная карта окружения через PMREMGenerator (без внешних HDRI и jsm)
+    // Нейтральная интерьерная карта окружения с приглушённым нижним отскоком (чтобы потолок оставался тёмно-серым)
     function buildInteriorEnvironment() {
       const pmrem = new THREE.PMREMGenerator(renderer);
       pmrem.compileCubemapShader();
 
       const envScene = new THREE.Scene();
-      envScene.background = new THREE.Color(0x28303d);
+      envScene.background = new THREE.Color(0x2a2d32);
 
       const shellGeo = new THREE.BoxGeometry(20, 12, 20);
       const shellMat = new THREE.MeshStandardMaterial({
-        color: 0x4b5563,
-        roughness: 0.92,
+        color: 0x3b3e44,
+        roughness: 0.95,
         metalness: 0.0,
         side: THREE.BackSide
       });
@@ -765,14 +904,13 @@
       envScene.add(shell);
 
       const emitters = [
-        // Потолочный рассеянный свет
-        { pos: [0, 5.7, 0], rot: [Math.PI / 2, 0, 0], size: [12, 12], color: 0xf4f7fb, mult: 1.9 },
-        // Имитация светлого окна сбоку
-        { pos: [9.6, 1.5, 0], rot: [0, -Math.PI / 2, 0], size: [14, 5], color: 0xfff8ec, mult: 2.6 },
-        // Мягкий отражённый свет от противоположной стены
-        { pos: [-9.6, 1.0, 0], rot: [0, Math.PI / 2, 0], size: [12, 4.5], color: 0xdbe7f8, mult: 1.1 },
-        // Тёплый отскок от пола
-        { pos: [0, -5.7, 0], rot: [-Math.PI / 2, 0, 0], size: [14, 14], color: 0x5c5852, mult: 0.7 }
+        // Потолочные нейтрально-белые светильники
+        { pos: [0, 5.7, 0], rot: [Math.PI / 2, 0, 0], size: [14, 14], color: 0xf7f9fc, mult: 1.75 },
+        // Мягкое отражение от стен
+        { pos: [9.6, 0.8, 0], rot: [0, -Math.PI / 2, 0], size: [14, 4.5], color: 0xcfd4dc, mult: 0.85 },
+        { pos: [-9.6, 0.8, 0], rot: [0, Math.PI / 2, 0], size: [14, 4.5], color: 0xc2c8d0, mult: 0.75 },
+        // Сдержанный отскок от пола, чтобы не пересвечивать потолок
+        { pos: [0, -5.7, 0], rot: [-Math.PI / 2, 0, 0], size: [14, 14], color: 0x2f3237, mult: 0.45 }
       ];
 
       const disposables = [shellGeo, shellMat];
@@ -787,7 +925,7 @@
         disposables.push(g, m);
       });
 
-      const rt = pmrem.fromScene(envScene, 0.05);
+      const rt = pmrem.fromScene(envScene, 0.06);
       disposables.forEach((item) => item.dispose());
       pmrem.dispose();
       return rt;
@@ -799,29 +937,83 @@
     /* =========================================================================
        4. ОСВЕЩЕНИЕ ИНТЕРЬЕРА И ТЕНИ
        ========================================================================= */
-    const BASE_HEMI_INTENSITY = 0.56;
-    const BASE_AMBIENT_INTENSITY = 0.22;
+    const BASE_AMBIENT_INTENSITY = 0.07;
+    const BASE_HEMI_INTENSITY = 0.42;
+    const BASE_CEILING_DIR_INTENSITY = 0.52;
+    const BASE_SPOT_INTENSITY = 0.38;
 
+    // Минимальный общий свет, чтобы тени под партами и потолок сохраняли глубину
     const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
     scene.add(ambientLight);
 
-    const hemiLight = new THREE.HemisphereLight(0xf1f6ff, 0x4c5463, BASE_HEMI_INTENSITY);
+    // Светлое верхнее полушарие (столешницы/пол) + тёмно-серое нижнее (потолок/низ парт)
+    const hemiLight = new THREE.HemisphereLight(0xf6f8fb, 0x34373d, BASE_HEMI_INTENSITY);
     hemiLight.position.set(0, 12, 0);
     scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight(0xfff5e4, DEFAULT_LIGHTING.sunIntensity);
+    // Основной верхне-боковой свет (управляется ползунками и задаёт мягкие диагональные тени)
+    const sunLight = new THREE.DirectionalLight(0xfffbf4, DEFAULT_LIGHTING.sunIntensity);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(2048, 2048);
-    sunLight.shadow.bias = -0.0004;
-    sunLight.shadow.normalBias = 0.035;
+    sunLight.shadow.bias = -0.00025;
+    sunLight.shadow.normalBias = 0.026;
     scene.add(sunLight);
     scene.add(sunLight.target);
 
+    // Второй мягкий верхний потолочный свет с тенью (формирует мягкие двойные тени под партами и стульями)
+    const ceilingDirLight = new THREE.DirectionalLight(0xf5f8ff, BASE_CEILING_DIR_INTENSITY);
+    ceilingDirLight.castShadow = true;
+    ceilingDirLight.shadow.mapSize.set(1024, 1024);
+    ceilingDirLight.shadow.bias = -0.0003;
+    ceilingDirLight.shadow.normalBias = 0.028;
+    scene.add(ceilingDirLight);
+    scene.add(ceilingDirLight.target);
+
+    // 4 широких потолочных светильника строго вниз — дают мягкий градиент на стенах и затухание в углах, не засвечивая потолок
+    const ceilingSpots = [];
+    for (let i = 0; i < 4; i++) {
+      const spot = new THREE.SpotLight(0xfafcff, BASE_SPOT_INTENSITY, 12, Math.PI * 0.48, 1.0, 1.6);
+      spot.castShadow = false;
+      scene.add(spot);
+      scene.add(spot.target);
+      ceilingSpots.push(spot);
+    }
+
     const lightState = { ...DEFAULT_LIGHTING };
     const roomBounds = new THREE.Box3(
-      new THREE.Vector3(-5.02, 0, -8.75),
-      new THREE.Vector3(5.02, 3.65, 8.75)
+      new THREE.Vector3(-4.52, 0, -7.87),
+      new THREE.Vector3(4.52, 3.65, 7.87)
     );
+
+    function updateCeilingSpots() {
+      const center = new THREE.Vector3();
+      const size = new THREE.Vector3();
+      roomBounds.getCenter(center);
+      roomBounds.getSize(size);
+
+      const lampY = roomBounds.max.y - 0.14;
+      const dx = size.x * 0.22;
+      const dz = size.z * 0.26;
+      const offsets = [
+        [-dx, -dz],
+        [ dx, -dz],
+        [-dx,  dz],
+        [ dx,  dz]
+      ];
+
+      ceilingSpots.forEach((spot, idx) => {
+        const [ox, oz] = offsets[idx];
+        spot.position.set(center.x + ox, lampY, center.z + oz);
+        spot.target.position.set(center.x + ox, roomBounds.min.y, center.z + oz);
+        spot.target.updateMatrixWorld();
+      });
+    }
+
+    function requestShadowUpdate() {
+      sunLight.shadow.needsUpdate = true;
+      ceilingDirLight.shadow.needsUpdate = true;
+      renderer.shadowMap.needsUpdate = true;
+    }
 
     function updateSunAndShadowBounds() {
       const center = new THREE.Vector3();
@@ -832,7 +1024,7 @@
 
       const az = THREE.MathUtils.degToRad(lightState.sunAzimuth);
       const el = THREE.MathUtils.degToRad(lightState.sunElevation);
-      const dist = radius * 2.4;
+      const dist = radius * 2.2;
 
       sunLight.position.set(
         center.x + dist * Math.cos(el) * Math.sin(az),
@@ -842,15 +1034,35 @@
       sunLight.target.position.copy(center);
       sunLight.target.updateMatrixWorld();
 
-      const d = radius * 1.12;
+      const d = radius * 1.04;
       sunLight.shadow.camera.left = -d;
       sunLight.shadow.camera.right = d;
       sunLight.shadow.camera.top = d;
       sunLight.shadow.camera.bottom = -d;
-      sunLight.shadow.camera.near = Math.max(0.5, dist - radius * 1.6);
-      sunLight.shadow.camera.far = dist + radius * 1.8;
+      sunLight.shadow.camera.near = Math.max(0.5, dist - radius * 1.5);
+      sunLight.shadow.camera.far = dist + radius * 1.6;
       sunLight.shadow.camera.updateProjectionMatrix();
-      sunLight.shadow.needsUpdate = true;
+
+      // Второй потолочный источник направлен круто сверху с противоположной стороны
+      const oppAz = az + Math.PI;
+      const topEl = THREE.MathUtils.degToRad(76);
+      ceilingDirLight.position.set(
+        center.x + dist * Math.cos(topEl) * Math.sin(oppAz),
+        center.y + dist * Math.sin(topEl),
+        center.z + dist * Math.cos(topEl) * Math.cos(oppAz)
+      );
+      ceilingDirLight.target.position.copy(center);
+      ceilingDirLight.target.updateMatrixWorld();
+
+      ceilingDirLight.shadow.camera.left = -d;
+      ceilingDirLight.shadow.camera.right = d;
+      ceilingDirLight.shadow.camera.top = d;
+      ceilingDirLight.shadow.camera.bottom = -d;
+      ceilingDirLight.shadow.camera.near = Math.max(0.5, dist - radius * 1.5);
+      ceilingDirLight.shadow.camera.far = dist + radius * 1.6;
+      ceilingDirLight.shadow.camera.updateProjectionMatrix();
+
+      requestShadowUpdate();
     }
 
     /* =========================================================================
@@ -920,7 +1132,7 @@
     }
 
     /* =========================================================================
-       6. АВТОАНАЛИЗ ГЕОМЕТРИИ МОДЕЛИ (ОКНА, СТОЛ ПРЕПОДАВАТЕЛЯ, СТОЛ СТУДЕНТА)
+       6. АВТОАНАЛИЗ ГЕОМЕТРИИ МОДЕЛИ
        ========================================================================= */
     function clampInsideRoom(vec, marginXZ = 0.55, minY = 0.45, marginTop = 0.35) {
       return new THREE.Vector3(
@@ -930,7 +1142,6 @@
       );
     }
 
-    // Определяем, на какой длинной стене (-X или +X) находятся оконные проёмы
     function detectWindowWallSign(roomShellMesh) {
       if (!roomShellMesh) return 1;
 
@@ -961,7 +1172,6 @@
           }
         }
 
-        // Оцениваем рельеф/откосы по разбросу глубины попаданий и числу вершин у стены
         let recessHits = 0;
         if (hitXs.length > 3) {
           const sorted = hitXs.slice().sort((a, b) => a - b);
@@ -993,7 +1203,6 @@
       return scorePosX >= scoreNegX ? 1 : -1;
     }
 
-    // Находим отдельное рабочее место студента внутри объединённого меша Cube.004
     function findRepresentativeStudentDesk(studentNode, fallbackBox) {
       if (!studentNode) return null;
 
@@ -1005,7 +1214,6 @@
       });
       if (!meshes.length) return null;
 
-      // Кластеризация вершин по 2D-сетке XZ (шаг 0.28 м) для выделения одного стола
       const cellSize = 0.28;
       const cells = new Map();
       const v = new THREE.Vector3();
@@ -1075,13 +1283,11 @@
       });
 
       if (clusters.length) {
-        // Выбираем стол ближе к передней центральной зоне аудитории (удобно осматривать со всех сторон)
         const idealPoint = new THREE.Vector3(-0.3, 0.75, 1.1);
         clusters.sort((a, b) => a.center.distanceTo(idealPoint) - b.center.distanceTo(idealPoint));
         return clusters[0].box;
       }
 
-      // Надёжный fallback по Box3 массива студенческих столов
       if (fallbackBox && !fallbackBox.isEmpty()) {
         const c = new THREE.Vector3();
         fallbackBox.getCenter(c);
@@ -1096,28 +1302,14 @@
     function calibratePresetsFromModel(modelRoot) {
       modelRoot.updateMatrixWorld(true);
 
-      // Поиск ключевых узлов прикреплённой модели
       let roomShell = null;
-      let maxShellVol = 0;
       const teacherNodes = [];
       let studentNode = null;
       let boardNode = null;
 
       modelRoot.traverse((obj) => {
         const name = obj.name || '';
-        if (obj.isMesh) {
-          const b = new THREE.Box3().setFromObject(obj);
-          const s = new THREE.Vector3();
-          b.getSize(s);
-          const vol = s.x * s.y * s.z;
-          if (name === 'Plane' || (!roomShell && vol > maxShellVol)) {
-            if (name === 'Plane' || vol > maxShellVol) {
-              maxShellVol = vol;
-              roomShell = obj;
-            }
-          }
-        }
-
+        if (obj.isMesh && name === 'Plane') roomShell = obj;
         if (name === 'Plane.002') boardNode = obj;
         if (name === 'Cube.002' || name === 'Cube.004') studentNode = studentNode || obj;
         if (name === 'Cube.005' || name === 'Cube.006') teacherNodes.push(obj);
@@ -1131,7 +1323,6 @@
       const eyeY = Math.min(1.62, roomSize.y * 0.45);
       const windowSign = detectWindowWallSign(roomShell);
 
-      // Определяем, в какую сторону смотрит доска (+Z или -Z)
       let frontSign = 1;
       if (boardNode) {
         const bBox = new THREE.Box3().setFromObject(boardNode);
@@ -1140,13 +1331,11 @@
         frontSign = bCenter.z >= roomCenter.z ? 1 : -1;
       }
 
-      // Направляем солнце по умолчанию со стороны найденной оконной стены внутрь аудитории
-      DEFAULT_LIGHTING.sunAzimuth = windowSign > 0 ? 75 : 285;
+      DEFAULT_LIGHTING.sunAzimuth = windowSign > 0 ? 72 : 288;
       lightState.sunAzimuth = DEFAULT_LIGHTING.sunAzimuth;
       dom.sliderSunAzimuth.value = String(lightState.sunAzimuth);
       dom.valSunAzimuth.textContent = lightState.sunAzimuth + '°';
 
-      // 1. Общий план — обзор 360° с возвышенной позиции, target на минимальном расстоянии для 360°
       if (CAMERA_PRESETS.overview.autoFit) {
         const pos = clampInsideRoom(new THREE.Vector3(
           roomCenter.x,
@@ -1158,7 +1347,6 @@
         CAMERA_PRESETS.overview.target = [target.x, target.y, target.z];
       }
 
-      // 2. Оконная зона — обзор 360° со взглядом на стену с окнами
       if (CAMERA_PRESETS.windowSide.autoFit) {
         const pos = clampInsideRoom(new THREE.Vector3(
           roomCenter.x - windowSign * (roomSize.x * 0.24),
@@ -1175,7 +1363,6 @@
         CAMERA_PRESETS.windowSide.target = [target.x, target.y, target.z];
       }
 
-      // 3. Зона напротив окон — обзор 360° со взглядом на внутреннюю стену
       if (CAMERA_PRESETS.innerWall.autoFit) {
         const innerSign = -windowSign;
         const pos = clampInsideRoom(new THREE.Vector3(
@@ -1193,14 +1380,12 @@
         CAMERA_PRESETS.innerWall.target = [target.x, target.y, target.z];
       }
 
-      // 4. Стол преподавателя (Cube.005 + Cube.006)
       if (CAMERA_PRESETS.teacherDesk.autoFit && teacherNodes.length) {
         const tBox = new THREE.Box3();
         teacherNodes.forEach((n) => tBox.expandByObject(n));
         if (!tBox.isEmpty()) {
           const tCenter = new THREE.Vector3();
           tBox.getCenter(tCenter);
-          // Ставим камеру со стороны шкафа перед столом преподавателя
           const dirToCenterX = tCenter.x >= roomCenter.x ? -1 : 1;
           const target = new THREE.Vector3(tCenter.x, Math.min(tBox.max.y * 0.66, 0.84), tCenter.z);
           const pos = clampInsideRoom(new THREE.Vector3(
@@ -1213,7 +1398,6 @@
         }
       }
 
-      // 5. Стол студента (выделенный кластер из Cube.002 / Cube.004)
       if (CAMERA_PRESETS.studentDesk.autoFit && studentNode) {
         const allStudentsBox = new THREE.Box3().setFromObject(studentNode);
         const deskBox = findRepresentativeStudentDesk(studentNode, allStudentsBox);
@@ -1233,78 +1417,127 @@
     }
 
     /* =========================================================================
-       7. АВТОЗАГРУЗКА ВСТРОЕННОЙ 3D-МОДЕЛИ
+       7. АВТОЗАГРУЗКА 3D-МОДЕЛИ (ЧЕРЕЗ РАННИЙ PRELOAD / CACHE API)
        ========================================================================= */
     const modelGroup = new THREE.Group();
     scene.add(modelGroup);
 
     const gltfLoader = new THREE.GLTFLoader();
 
-    gltfLoader.load(
-      MODEL_URL,
-      (gltf) => {
-        const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
-        if (!root) {
-          showLoaderError('Модель пуста', 'В файле ' + MODEL_URL + ' не найдено 3D-сцены.');
-          return;
-        }
-
-        // Настройка PBR-материалов и теней для всех мешей
-        root.traverse((child) => {
-          if (!child.isMesh) return;
-          child.castShadow = true;
-          child.receiveShadow = true;
-
-          const mats = Array.isArray(child.material) ? child.material : [child.material];
-          mats.forEach((mat) => {
-            if (!mat) return;
-            if ('envMapIntensity' in mat) mat.envMapIntensity = 0.55;
-            if ('roughness' in mat && mat.roughness === 0) mat.roughness = 0.65;
-            mat.needsUpdate = true;
-          });
-        });
-
-        // Нормализация позиции: центрируем по X и Z, пол на Y = 0, сохраняем масштаб в метрах
-        root.updateMatrixWorld(true);
-        const rawBox = new THREE.Box3().setFromObject(root);
-        const rawCenter = new THREE.Vector3();
-        rawBox.getCenter(rawCenter);
-
-        root.position.set(-rawCenter.x, -rawBox.min.y, -rawCenter.z);
-        modelGroup.add(root);
-        modelGroup.updateMatrixWorld(true);
-
-        roomBounds.setFromObject(modelGroup);
-        calibratePresetsFromModel(modelGroup);
-        updateSunAndShadowBounds();
-
-        // Стартуем сразу в центре аудитории («Общий план»)
-        flyToPreset('overview', 0);
-
-        dom.loaderOverlay.classList.add('hidden');
-      },
-      (xhr) => {
-        if (xhr && xhr.total > 0) {
-          const pct = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
-          dom.loaderText.textContent = 'Загрузка модели… ' + pct + '%';
-        }
-      },
-      (err) => {
-        console.error('Ошибка загрузки модели:', err);
-        const isFileProtocol = window.location.protocol === 'file:';
-        showLoaderError(
-          'Не удалось загрузить ' + MODEL_URL,
-          isFileProtocol
-            ? 'Откройте страницу через GitHub Pages или локальный сервер (например, python -m http.server).'
-            : 'Убедитесь, что файл ' + MODEL_URL + ' лежит в той же папке, что и index.html.'
-        );
+    function handleModelLoaded(gltf) {
+      const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+      if (!root) {
+        showLoaderError('Модель пуста', 'В файле ' + MODEL_URL + ' не найдено 3D-сцены.');
+        return;
       }
-    );
+
+      // Настройка PBR-материалов и теней: оболочка комнаты принимает тени, но не блокирует свет
+      root.traverse((child) => {
+        if (!child.isMesh) return;
+
+        const isShell = SHELL_NO_CAST_SHADOW.has(child.name);
+        const isLamp = child.name === 'lamps';
+
+        child.castShadow = !isShell;
+        child.receiveShadow = !isLamp;
+
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        mats.forEach((mat) => {
+          if (!mat) return;
+          if (mat.name === 'LAMP') {
+            if (mat.emissive) mat.emissive.setHex(0xffffff);
+            mat.emissiveIntensity = 3.0;
+          } else {
+            if ('envMapIntensity' in mat) mat.envMapIntensity = 0.24;
+            if ('roughness' in mat && mat.roughness === 0) mat.roughness = 0.65;
+          }
+          mat.needsUpdate = true;
+        });
+      });
+
+      root.updateMatrixWorld(true);
+      const rawBox = new THREE.Box3().setFromObject(root);
+      const rawCenter = new THREE.Vector3();
+      rawBox.getCenter(rawCenter);
+
+      root.position.set(-rawCenter.x, -rawBox.min.y, -rawCenter.z);
+      modelGroup.add(root);
+      modelGroup.updateMatrixWorld(true);
+
+      roomBounds.setFromObject(modelGroup);
+      calibratePresetsFromModel(modelGroup);
+      updateCeilingSpots();
+      updateSunAndShadowBounds();
+
+      flyToPreset('overview', 0);
+
+      // Предварительная компиляция шейдеров и один рендер теней до скрытия лоадера
+      renderer.compile(scene, camera);
+      requestShadowUpdate();
+      renderer.render(scene, camera);
+
+      dom.loaderOverlay.classList.add('hidden');
+    }
+
+    function handleModelError(err) {
+      console.error('Ошибка загрузки модели:', err);
+      const isFileProtocol = window.location.protocol === 'file:';
+      showLoaderError(
+        'Не удалось загрузить ' + MODEL_URL,
+        isFileProtocol
+          ? 'Откройте страницу через GitHub Pages или локальный сервер (например, python -m http.server).'
+          : 'Убедитесь, что файл ' + MODEL_URL + ' лежит в той же папке, что и index.html.'
+      );
+    }
+
+    const preload = window.__MODEL_PRELOAD;
+    if (preload && preload.promise) {
+      preload.onProgress((loaded, total, cached) => {
+        if (cached) {
+          dom.loaderText.textContent = 'Подготовка сцены…';
+        } else if (total > 0) {
+          const pct = Math.min(100, Math.round((loaded / total) * 100));
+          dom.loaderText.textContent = pct < 100 ? ('Загрузка модели… ' + pct + '%') : 'Подготовка сцены…';
+        }
+      });
+
+      preload.promise
+        .then((buffer) => {
+          dom.loaderText.textContent = 'Подготовка сцены…';
+          gltfLoader.parse(buffer, './', handleModelLoaded, handleModelError);
+        })
+        .catch(() => {
+          // Фолбэк на стандартный загрузчик
+          gltfLoader.load(
+            MODEL_URL,
+            handleModelLoaded,
+            (xhr) => {
+              if (xhr && xhr.total > 0) {
+                const pct = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
+                dom.loaderText.textContent = 'Загрузка модели… ' + pct + '%';
+              }
+            },
+            handleModelError
+          );
+        });
+    } else {
+      gltfLoader.load(
+        MODEL_URL,
+        handleModelLoaded,
+        (xhr) => {
+          if (xhr && xhr.total > 0) {
+            const pct = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
+            dom.loaderText.textContent = 'Загрузка модели… ' + pct + '%';
+          }
+        },
+        handleModelError
+      );
+    }
 
     /* =========================================================================
        8. ИНТЕРФЕЙС: ЯРЛЫКИ, ВКЛАДКИ «РАКУРСЫ», «РЕНДЕР» И «СНИМОК PNG»
        ========================================================================= */
-    let openTab = null; // 'views' | 'render' | null
+    let openTab = null;
 
     function setOpenTab(tabName) {
       openTab = openTab === tabName ? null : tabName;
@@ -1327,7 +1560,6 @@
       if (e.key === 'Escape' && openTab) setOpenTab(null);
     });
 
-    // Генерация кнопок 5 ракурсов
     function renderPresetButtons() {
       dom.presetList.innerHTML = '';
       Object.entries(CAMERA_PRESETS).forEach(([key, preset], index) => {
@@ -1358,10 +1590,13 @@
 
     renderPresetButtons();
 
-    // Применение настроек рендера
     function applyFillLight(factor) {
       hemiLight.intensity = BASE_HEMI_INTENSITY * factor;
       ambientLight.intensity = BASE_AMBIENT_INTENSITY * factor;
+      ceilingDirLight.intensity = BASE_CEILING_DIR_INTENSITY * factor;
+      ceilingSpots.forEach((spot) => {
+        spot.intensity = BASE_SPOT_INTENSITY * factor;
+      });
     }
 
     function applyBackground(mode) {
@@ -1376,6 +1611,7 @@
       lightState.shadows = enabled;
       renderer.shadowMap.enabled = enabled;
       sunLight.castShadow = enabled;
+      ceilingDirLight.castShadow = enabled;
       dom.btnShadows.classList.toggle('on', enabled);
       dom.btnShadows.setAttribute('aria-checked', String(enabled));
 
@@ -1385,6 +1621,7 @@
           mats.forEach((m) => { if (m) m.needsUpdate = true; });
         }
       });
+      requestShadowUpdate();
     }
 
     function syncLightingUI() {
@@ -1454,7 +1691,6 @@
       syncLightingUI();
     });
 
-    // Снимок PNG текущего кадра без интерфейса
     dom.btnSnapshot.addEventListener('click', () => {
       renderer.render(scene, camera);
       const dataUrl = renderer.domElement.toDataURL('image/png');
@@ -1489,7 +1725,6 @@
       requestAnimationFrame(animate);
       controls.update();
 
-      // Не даём камере и точке обзора выходить за пределы стен, пола и потолка
       const padXZ = 0.35;
       const padY = 0.25;
       camera.position.x = THREE.MathUtils.clamp(camera.position.x, roomBounds.min.x + padXZ, roomBounds.max.x - padXZ);
@@ -1504,7 +1739,7 @@
     }
     animate();
     window.getCam = () => console.log(`position: [${camera.position.toArray().map(n => +n.toFixed(2))}],\ntarget: [${controls.target.toArray().map(n => +n.toFixed(2))}],`);
-  })();
+  });
   </script>
 </body>
 </html>
