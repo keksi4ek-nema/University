@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Автоматическое запекание света Cycles (Combined Lightmap + Color Management сцены)
+Быстрое и надёжное запекание света Cycles (Combined Lightmap + Color Management сцены)
 из classroom_2.0.blend в оптимизированный model.glb (KHR_materials_unlit + Draco)
-для GitHub Pages. Подходит для запуска локально и в GitHub Actions (Linux headless).
+для GitHub Pages.
 
 Запуск:
     blender --background bake/classroom_2.0.blend --python-exit-code 1 \
       --python bake/bake_classroom.py \
-      -- practice_of_educational_environment/model.glb --samples 48 --cpu
+      -- practice_of_educational_environment/model.glb --samples 24 --cpu
 """
 
 import os
@@ -19,14 +19,15 @@ import bpy
 import bmesh
 from mathutils import Matrix
 
-DEFAULT_SAMPLES = 48
+DEFAULT_SAMPLES = 24
 USE_DENOISE = True
-JPEG_QUALITY = 88
+JPEG_QUALITY = 85
 ENABLE_DRACO = True
 
+# Сбалансированные разрешения под 4-ядерный CPU GitHub Actions (укладывается в ~10–15 мин)
 ATLAS_CONFIG = {
-    "room":      {"res": 4096, "margin": 8, "island_margin": 0.0025},
-    "furniture": {"res": 4096, "margin": 8, "island_margin": 0.0020},
+    "room":      {"res": 2048, "margin": 6, "island_margin": 0.0030},
+    "furniture": {"res": 2048, "margin": 6, "island_margin": 0.0025},
     "posters":   {"res": 2048, "margin": 6, "island_margin": 0.0030},
     "details":   {"res": 1024, "margin": 4, "island_margin": 0.0020},
 }
@@ -98,7 +99,6 @@ def set_cycles_device(scene, force_cpu=False):
         except Exception:
             continue
 
-    # Обязательно сбрасываем compute_device_type обратно в NONE, чтобы не оставлять ONEAPI на CPU
     try:
         prefs.compute_device_type = 'NONE'
     except Exception:
@@ -203,12 +203,6 @@ def ensure_default_material(obj):
 
 
 def prepare_meshes_from_depsgraph(raw_objs):
-    """
-    Двухпроходная конвертация через Depsgraph API:
-    1. Снимаем вычисленные меши (со всеми модификаторами и кривыми) с исходной нетронутой сцены.
-    2. Подменяем геометрию, применяем масштаб в чистом Python/BMesh (без bpy.ops.object.convert)
-       и валидируем каждый меш, чтобы исключить segfault в Cycles.
-    """
     log(f"Снимок вычисленной геометрии для {len(raw_objs)} объектов через Depsgraph...")
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -231,7 +225,6 @@ def prepare_meshes_from_depsgraph(raw_objs):
                 bpy.data.meshes.remove(eval_mesh)
             continue
 
-        # Сохраняем материалы, включая назначенные на уровне Object (slot.link == 'OBJECT')
         slot_mats = [slot.material for slot in eval_obj.material_slots]
         if slot_mats and len(eval_mesh.materials) == len(slot_mats):
             for idx, m in enumerate(slot_mats):
@@ -251,7 +244,6 @@ def prepare_meshes_from_depsgraph(raw_objs):
             target_obj.parent = None
             target_obj.data = new_mesh
         else:
-            # Конвертированные кривые/поверхности переносим в новый MESH-объект с тем же именем
             orig_name = orig_obj.name
             target_cols = list(orig_obj.users_collection) or [bpy.context.scene.collection]
             orig_obj.name = f"__old_{orig_name}"
@@ -265,7 +257,6 @@ def prepare_meshes_from_depsgraph(raw_objs):
         target_obj.lock_rotation = (False, False, False)
         target_obj.lock_scale = (False, False, False)
 
-        # Применяем масштаб прямо в вершины меша; при отрицательном scale переворачиваем нормали
         loc, rot, scale = world_mat.decompose()
         if (abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
                 and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)):
@@ -340,7 +331,6 @@ def make_unlit_material(mat_name, image=None, color=(1.0, 1.0, 1.0, 1.0)):
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     out.location = (320, 0)
 
-    # Background -> Material Output экспортируется Khronos glTF I/O как KHR_materials_unlit
     bg = nt.nodes.new("ShaderNodeBackground")
     bg.location = (60, 0)
     bg.inputs["Strength"].default_value = 1.0
@@ -415,7 +405,6 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         except Exception:
             pass
 
-    # save_render() применяет точный Color Management сцены (AgX/Filmic + экспозиция)
     jpg_path = os.path.join(temp_dir, f"baked_{group_name}.jpg")
     scene.render.image_settings.file_format = 'JPEG'
     scene.render.image_settings.color_mode = 'RGB'
@@ -470,14 +459,14 @@ def main():
 
     scene.render.use_persistent_data = False
     scene.cycles.samples = samples
-    scene.cycles.max_bounces = 6
-    scene.cycles.diffuse_bounces = 4
-    scene.cycles.glossy_bounces = 2
-    scene.cycles.transmission_bounces = 4
-    scene.cycles.transparent_max_bounces = 4
+    scene.cycles.max_bounces = 4
+    scene.cycles.diffuse_bounces = 2
+    scene.cycles.glossy_bounces = 1
+    scene.cycles.transmission_bounces = 2
+    scene.cycles.transparent_max_bounces = 3
     if hasattr(scene.cycles, "use_adaptive_sampling"):
         scene.cycles.use_adaptive_sampling = True
-        scene.cycles.adaptive_threshold = 0.025
+        scene.cycles.adaptive_threshold = 0.03
     if hasattr(scene.cycles, "use_denoising"):
         scene.cycles.use_denoising = USE_DENOISE
     if USE_DENOISE and hasattr(scene.cycles, "denoiser"):

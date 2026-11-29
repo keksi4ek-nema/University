@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       samples:
-        description: 'Количество сэмплов Cycles (48 — быстро и чисто, 64–96 — выше качество)'
+        description: 'Количество сэмплов Cycles (24 — быстро и чисто с шумодавом, 36–48 — выше качество)'
         required: true
-        default: '48'
+        default: '24'
         type: string
 
 permissions:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   bake:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
