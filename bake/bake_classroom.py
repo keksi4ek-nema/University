@@ -38,6 +38,8 @@ def parse_cli_args():
     out_path = os.path.join(blend_dir, "model.glb")
     samples = DEFAULT_SAMPLES
     force_cpu = False
+    use_adaptive = False
+    use_denoise = False  # [PATCHED_PER_OBJECT_BAKE]
 
     if "--" in sys.argv:
         args = sys.argv[sys.argv.index("--") + 1:]
@@ -50,13 +52,19 @@ def parse_cli_args():
             elif a == "--cpu":
                 force_cpu = True
                 i += 1
+            elif a == "--adaptive":
+                use_adaptive = True
+                i += 1
+            elif a == "--denoise":
+                use_denoise = True
+                i += 1
             elif not a.startswith("--"):
                 out_path = os.path.abspath(a)
                 i += 1
             else:
                 i += 1
 
-    return out_path, samples, force_cpu
+    return out_path, samples, force_cpu, use_adaptive, use_denoise
 
 
 def log(msg):
@@ -396,8 +404,11 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         bake.target = 'IMAGE_TEXTURES'
 
     bpy.context.view_layer.update()
-    select_only(objs)
-    bpy.ops.object.bake(type='COMBINED')
+    for idx, obj in enumerate(objs):
+        log(f"  [{group_name}] ({idx + 1}/{len(objs)}) запекаем '{obj.name}'...")
+        bake.use_clear = (idx == 0)
+        select_only([obj])
+        bpy.ops.object.bake(type='COMBINED')
 
     for nt, node in temp_nodes:
         try:
@@ -453,7 +464,7 @@ def export_glb(objs, filepath):
 
 def main():
     t_total = time.time()
-    out_glb, samples, force_cpu = parse_cli_args()
+    out_glb, samples, force_cpu, use_adaptive, use_denoise = parse_cli_args()
     scene = bpy.context.scene
     set_cycles_device(scene, force_cpu=force_cpu)
 
@@ -465,16 +476,16 @@ def main():
     scene.cycles.transmission_bounces = 2
     scene.cycles.transparent_max_bounces = 3
     if hasattr(scene.cycles, "use_adaptive_sampling"):
-        scene.cycles.use_adaptive_sampling = True
+        scene.cycles.use_adaptive_sampling = use_adaptive
         scene.cycles.adaptive_threshold = 0.03
     if hasattr(scene.cycles, "use_denoising"):
-        scene.cycles.use_denoising = USE_DENOISE
-    if USE_DENOISE and hasattr(scene.cycles, "denoiser"):
+        scene.cycles.use_denoising = use_denoise
+    if use_denoise and hasattr(scene.cycles, "denoiser"):
         try:
             scene.cycles.denoiser = 'OPENIMAGEDENOISE'
         except Exception:
             pass
-    if USE_DENOISE and hasattr(scene.cycles, "denoising_input_passes"):
+    if use_denoise and hasattr(scene.cycles, "denoising_input_passes"):
         try:
             scene.cycles.denoising_input_passes = 'RGB_ALBEDO_NORMAL'
         except Exception:
