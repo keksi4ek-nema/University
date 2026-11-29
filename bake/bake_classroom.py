@@ -5,7 +5,9 @@
 для GitHub Pages. Подходит для запуска локально и в GitHub Actions (Linux headless).
 
 Запуск:
-    blender --background bake/classroom_2.0.blend --python bake/bake_classroom.py -- practice_of_educational_environment/model.glb --samples 48
+    blender --background bake/classroom_2.0.blend --python-exit-code 1 \
+      --python bake/bake_classroom.py \
+      -- practice_of_educational_environment/model.glb --samples 48 --cpu
 """
 
 import os
@@ -14,6 +16,8 @@ import math
 import time
 import tempfile
 import bpy
+import bmesh
+from mathutils import Matrix
 
 DEFAULT_SAMPLES = 48
 USE_DENOISE = True
@@ -32,6 +36,7 @@ def parse_cli_args():
     blend_dir = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.getcwd()
     out_path = os.path.join(blend_dir, "model.glb")
     samples = DEFAULT_SAMPLES
+    force_cpu = False
 
     if "--" in sys.argv:
         args = sys.argv[sys.argv.index("--") + 1:]
@@ -41,44 +46,73 @@ def parse_cli_args():
             if a == "--samples" and i + 1 < len(args):
                 samples = max(8, int(args[i + 1]))
                 i += 2
+            elif a == "--cpu":
+                force_cpu = True
+                i += 1
             elif not a.startswith("--"):
                 out_path = os.path.abspath(a)
                 i += 1
             else:
                 i += 1
 
-    return out_path, samples
+    return out_path, samples, force_cpu
 
 
 def log(msg):
     print(f"[BAKE] {msg}", flush=True)
 
 
-def set_cycles_device(scene):
+def set_cycles_device(scene, force_cpu=False):
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
+
     try:
         prefs = bpy.context.preferences.addons['cycles'].preferences
-        for backend in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
+    except Exception:
+        prefs = None
+
+    if force_cpu or prefs is None:
+        if prefs is not None:
             try:
-                prefs.compute_device_type = backend
-                prefs.get_devices()
-                gpu_found = False
-                for dev in prefs.devices:
-                    if dev.type == backend:
-                        dev.use = True
-                        gpu_found = True
-                    else:
-                        dev.use = False
-                if gpu_found:
-                    scene.cycles.device = 'GPU'
-                    log(f"Устройство Cycles: GPU ({backend})")
-                    return
+                prefs.compute_device_type = 'NONE'
             except Exception:
-                continue
+                pass
+        log(f"Устройство Cycles: CPU (потоков: {os.cpu_count() or 1}, OpenImageDenoise={USE_DENOISE})")
+        return
+
+    for backend in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
+        try:
+            prefs.compute_device_type = backend
+            prefs.get_devices()
+            gpu_found = False
+            for dev in prefs.devices:
+                if dev.type == backend:
+                    dev.use = True
+                    gpu_found = True
+                else:
+                    dev.use = False
+            if gpu_found:
+                scene.cycles.device = 'GPU'
+                log(f"Устройство Cycles: GPU ({backend})")
+                return
+        except Exception:
+            continue
+
+    # Обязательно сбрасываем compute_device_type обратно в NONE, чтобы не оставлять ONEAPI на CPU
+    try:
+        prefs.compute_device_type = 'NONE'
     except Exception:
         pass
     log(f"Устройство Cycles: CPU (потоков: {os.cpu_count() or 1}, OpenImageDenoise={USE_DENOISE})")
+
+
+def unhide_layer_collections(layer_col):
+    if not layer_col.collection.hide_render:
+        layer_col.exclude = False
+        layer_col.hide_viewport = False
+        layer_col.collection.hide_viewport = False
+    for child in layer_col.children:
+        unhide_layer_collections(child)
 
 
 def is_render_visible(obj):
@@ -168,47 +202,95 @@ def ensure_default_material(obj):
                 obj.data.materials[i] = fallback
 
 
-def prepare_meshes(raw_objs):
-    log(f"Подготовка {len(raw_objs)} объектов (конвертация, модификаторы, масштаб)...")
-    ready = []
+def prepare_meshes_from_depsgraph(raw_objs):
+    """
+    Двухпроходная конвертация через Depsgraph API:
+    1. Снимаем вычисленные меши (со всеми модификаторами и кривыми) с исходной нетронутой сцены.
+    2. Подменяем геометрию, применяем масштаб в чистом Python/BMesh (без bpy.ops.object.convert)
+       и валидируем каждый меш, чтобы исключить segfault в Cycles.
+    """
+    log(f"Снимок вычисленной геометрии для {len(raw_objs)} объектов через Depsgraph...")
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    snapshots = []
     for obj in raw_objs:
-        unhide_for_ops(obj)
-
-        if obj.type != 'MESH':
-            select_only([obj])
-            bpy.ops.object.convert(target='MESH')
-
-        if obj.type != 'MESH' or not obj.data or len(obj.data.polygons) == 0:
+        try:
+            eval_obj = obj.evaluated_get(depsgraph)
+            eval_mesh = bpy.data.meshes.new_from_object(
+                eval_obj,
+                preserve_all_data_layers=True,
+                depsgraph=depsgraph,
+            )
+        except Exception as exc:
+            log(f"Пропуск {obj.name} ({obj.type}): {exc}")
             continue
 
-        if obj.data.users > 1:
-            obj.data = obj.data.copy()
-
-        obj.lock_location = (False, False, False)
-        obj.lock_rotation = (False, False, False)
-        obj.lock_scale = (False, False, False)
-
-        select_only([obj])
-        if obj.modifiers:
-            bpy.ops.object.convert(target='MESH')
-
-        if not obj.data or len(obj.data.polygons) == 0:
+        if eval_mesh is None or len(eval_mesh.polygons) == 0:
+            if eval_mesh is not None:
+                bpy.data.meshes.remove(eval_mesh)
             continue
 
-        if obj.parent is not None:
-            bpy.ops.object.parent_clear(type='CLEAR_KEEP_TRANSFORM')
+        # Сохраняем материалы, включая назначенные на уровне Object (slot.link == 'OBJECT')
+        slot_mats = [slot.material for slot in eval_obj.material_slots]
+        if slot_mats and len(eval_mesh.materials) == len(slot_mats):
+            for idx, m in enumerate(slot_mats):
+                if m is not None and eval_mesh.materials[idx] is None:
+                    eval_mesh.materials[idx] = m
 
-        det = obj.matrix_world.determinant()
-        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-        if det < 0:
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.select_all(action='SELECT')
-            bpy.ops.mesh.flip_normals()
-            bpy.ops.object.mode_set(mode='OBJECT')
+        snapshots.append((obj, eval_mesh, obj.matrix_world.copy()))
 
-        ensure_default_material(obj)
-        ready.append(obj)
+    log(f"Применение чистых мешей и масштаба для {len(snapshots)} объектов...")
+    ready = []
+    old_non_mesh_objs = []
 
+    for orig_obj, new_mesh, world_mat in snapshots:
+        if orig_obj.type == 'MESH':
+            target_obj = orig_obj
+            target_obj.modifiers.clear()
+            target_obj.parent = None
+            target_obj.data = new_mesh
+        else:
+            # Конвертированные кривые/поверхности переносим в новый MESH-объект с тем же именем
+            orig_name = orig_obj.name
+            target_cols = list(orig_obj.users_collection) or [bpy.context.scene.collection]
+            orig_obj.name = f"__old_{orig_name}"
+            target_obj = bpy.data.objects.new(orig_name, new_mesh)
+            for col in target_cols:
+                col.objects.link(target_obj)
+            old_non_mesh_objs.append(orig_obj)
+
+        unhide_for_ops(target_obj)
+        target_obj.lock_location = (False, False, False)
+        target_obj.lock_rotation = (False, False, False)
+        target_obj.lock_scale = (False, False, False)
+
+        # Применяем масштаб прямо в вершины меша; при отрицательном scale переворачиваем нормали
+        loc, rot, scale = world_mat.decompose()
+        if (abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
+                and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)):
+            scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
+            new_mesh.transform(scale_mat)
+            if scale.x * scale.y * scale.z < 0.0:
+                bm = bmesh.new()
+                bm.from_mesh(new_mesh)
+                for face in bm.faces:
+                    face.normal_flip()
+                bm.to_mesh(new_mesh)
+                bm.free()
+            target_obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
+        else:
+            target_obj.matrix_world = world_mat
+
+        new_mesh.validate(verbose=False, clean_customdata=False)
+        new_mesh.update()
+        ensure_default_material(target_obj)
+        ready.append(target_obj)
+
+    for old_obj in old_non_mesh_objs:
+        bpy.data.objects.remove(old_obj, do_unlink=True)
+
+    bpy.context.view_layer.update()
     return ready
 
 
@@ -231,6 +313,7 @@ def create_bake_uvs(objs, island_margin):
         if orig_render_uv is not None:
             orig_render_uv.active_render = True
 
+    bpy.context.view_layer.update()
     select_only(objs)
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
@@ -242,6 +325,9 @@ def create_bake_uvs(objs, island_margin):
         scale_to_bounds=True,
     )
     bpy.ops.object.mode_set(mode='OBJECT')
+    for obj in objs:
+        obj.data.update()
+    bpy.context.view_layer.update()
 
 
 def make_unlit_material(mat_name, image=None, color=(1.0, 1.0, 1.0, 1.0)):
@@ -319,6 +405,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
     if hasattr(bake, "target"):
         bake.target = 'IMAGE_TEXTURES'
 
+    bpy.context.view_layer.update()
     select_only(objs)
     bpy.ops.object.bake(type='COMBINED')
 
@@ -350,6 +437,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
 
 def export_glb(objs, filepath):
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    bpy.context.view_layer.update()
     select_only(objs)
 
     kwargs = {
@@ -376,10 +464,11 @@ def export_glb(objs, filepath):
 
 def main():
     t_total = time.time()
-    out_glb, samples = parse_cli_args()
+    out_glb, samples, force_cpu = parse_cli_args()
     scene = bpy.context.scene
-    set_cycles_device(scene)
+    set_cycles_device(scene, force_cpu=force_cpu)
 
+    scene.render.use_persistent_data = False
     scene.cycles.samples = samples
     scene.cycles.max_bounces = 6
     scene.cycles.diffuse_bounces = 4
@@ -405,9 +494,8 @@ def main():
     log(f"Сэмплы: {samples}, Color Management: {scene.view_settings.view_transform}, "
         f"Look={scene.view_settings.look}, Exposure={scene.view_settings.exposure:.2f}")
 
-    for col in bpy.data.collections:
-        if not col.hide_render:
-            col.hide_viewport = False
+    unhide_layer_collections(bpy.context.view_layer.layer_collection)
+    bpy.context.view_layer.update()
 
     raw_objs = [
         obj for obj in bpy.context.view_layer.objects
@@ -416,7 +504,7 @@ def main():
     if not raw_objs:
         raise RuntimeError("В сцене не найдено видимых для рендера объектов.")
 
-    mesh_objs = prepare_meshes(raw_objs)
+    mesh_objs = prepare_meshes_from_depsgraph(raw_objs)
 
     lamp_objs = []
     blend_objs = []

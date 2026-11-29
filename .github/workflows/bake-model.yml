@@ -43,14 +43,22 @@ jobs:
         run: |
           test -f bake/classroom_2.0.blend || { echo "Не найден bake/classroom_2.0.blend"; exit 1; }
           test -f bake/bake_classroom.py || { echo "Не найден bake/bake_classroom.py"; exit 1; }
-          rm -f practice_of_educational_environment/model.glb
+          rm -f practice_of_educational_environment/model.glb /tmp/*.crash.txt
           /tmp/blender/blender --background bake/classroom_2.0.blend \
             --python-exit-code 1 \
             --python bake/bake_classroom.py \
             -- practice_of_educational_environment/model.glb \
-            --samples "${{ inputs.samples }}"
+            --samples "${{ inputs.samples }}" \
+            --cpu
           test -s practice_of_educational_environment/model.glb || { echo "Новый model.glb не создан"; exit 1; }
           ls -lh practice_of_educational_environment/model.glb
+
+      - name: Show Blender crash log on failure
+        if: failure()
+        run: |
+          ls -la /tmp/*.crash.txt 2>/dev/null || true
+          cat /tmp/*.crash.txt 2>/dev/null || true
+          
           
       - name: Upload baked model artifact
         uses: actions/upload-artifact@v4
