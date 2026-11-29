@@ -176,7 +176,7 @@
       height: 100vh;
       height: 100dvh;
       overflow: hidden;
-      background: #141820;
+      background: #454648;
       color: var(--text-main);
       font-family: var(--font-sans);
       font-size: 13px;
@@ -672,33 +672,33 @@
       <div class="control-group">
         <div class="control-label">
           <span>Экспозиция</span>
-          <span id="val-exposure" class="control-val">0.92</span>
+          <span id="val-exposure" class="control-val">0.84</span>
         </div>
-        <input id="slider-exposure" type="range" min="0.50" max="1.60" step="0.02" value="0.92" />
+        <input id="slider-exposure" type="range" min="0.50" max="1.60" step="0.02" value="0.84" />
       </div>
 
       <div class="control-group">
         <div class="control-label">
           <span>Солнечный свет (из окон)</span>
-          <span id="val-sun-intensity" class="control-val">0.95</span>
+          <span id="val-sun-intensity" class="control-val">0.85</span>
         </div>
-        <input id="slider-sun-intensity" type="range" min="0.00" max="3.00" step="0.05" value="0.95" />
+        <input id="slider-sun-intensity" type="range" min="0.00" max="3.00" step="0.05" value="0.85" />
       </div>
 
       <div class="control-group">
         <div class="control-label">
           <span>Направление солнца</span>
-          <span id="val-sun-azimuth" class="control-val">72°</span>
+          <span id="val-sun-azimuth" class="control-val">69°</span>
         </div>
-        <input id="slider-sun-azimuth" type="range" min="0" max="360" step="1" value="72" />
+        <input id="slider-sun-azimuth" type="range" min="0" max="360" step="1" value="69" />
       </div>
 
       <div class="control-group">
         <div class="control-label">
           <span>Высота солнца</span>
-          <span id="val-sun-elevation" class="control-val">56°</span>
+          <span id="val-sun-elevation" class="control-val">26°</span>
         </div>
-        <input id="slider-sun-elevation" type="range" min="8" max="80" step="1" value="56" />
+        <input id="slider-sun-elevation" type="range" min="8" max="80" step="1" value="26" />
       </div>
 
       <div class="control-group">
@@ -788,28 +788,25 @@
       }
     };
 
-    // Базовые настройки света: нейтральный потолочный офисный свет + мягкие тени
+    // Базовые настройки света, откалиброванные под рендер Blender
     const DEFAULT_LIGHTING = {
-      exposure: 0.92,
-      sunIntensity: 0.95,
-      sunAzimuth: 72,
-      sunElevation: 56,
+      exposure: 0.84,
+      sunIntensity: 0.85,
+      sunAzimuth: 69,
+      sunElevation: 26,
       fillIntensity: 1.0,
       shadows: true,
       bgMode: 'dark'
     };
 
-    // Меши оболочки комнаты, которые принимают тени, но не перекрывают верхний свет
-    const SHELL_NO_CAST_SHADOW = new Set([
+    // Потолок и пол не отбрасывают тень (с учётом удаления точек в GLTFLoader),
+    // а стены (Base003) и оконные рамы (Cube010-012) — отбрасывают, формируя лучи из окон
+    const NO_CAST_SHADOW = new Set([
       'baza',
       'peregorodkas',
       'lamps',
-      'Base',
       'Base.002',
-      'Base.003',
-      'Cube.010',
-      'Cube.011',
-      'Cube.012'
+      'Base002'
     ]);
 
     /* =========================================================================
@@ -856,14 +853,15 @@
     const HAS_GSAP = typeof gsap !== 'undefined';
 
     /* =========================================================================
-       3. СЦЕНА, КАМЕРА, PBR-РЕНДЕРЕР И ПРОЦЕДУРНАЯ СРЕДА (PMREM)
+       3. СЦЕНА, КАМЕРА, PBR-РЕНДЕРЕР И НЕЙТРАЛЬНАЯ СРЕДА (PMREM)
        ========================================================================= */
     const scene = new THREE.Scene();
 
+    // Нейтральный тёмно-серый фон в окнах, как на рендере Blender (без синевы)
     const BG_COLORS = {
-      dark: new THREE.Color(0x141820),
-      light: new THREE.Color(0xe9eef5),
-      neutral: new THREE.Color(0x646c79)
+      dark: new THREE.Color(0x454648),
+      light: new THREE.Color(0xdce1e8),
+      neutral: new THREE.Color(0x6c6e72)
     };
     scene.background = BG_COLORS.dark;
 
@@ -880,23 +878,24 @@
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = DEFAULT_LIGHTING.exposure;
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    // Статическая сцена: пересчитываем карты теней только при изменении света
+    // PCFShadowMap поддерживает shadow.radius для мягкого размытия теней
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    // Статическая сцена: карты теней пересчитываются только при изменении света
     renderer.shadowMap.autoUpdate = false;
     dom.viewport.appendChild(renderer.domElement);
 
-    // Нейтральная интерьерная карта окружения с приглушённым нижним отскоком (чтобы потолок оставался тёмно-серым)
+    // Строго нейтральная ахроматическая карта окружения (без синего оттенка)
     function buildInteriorEnvironment() {
       const pmrem = new THREE.PMREMGenerator(renderer);
       pmrem.compileCubemapShader();
 
       const envScene = new THREE.Scene();
-      envScene.background = new THREE.Color(0x2a2d32);
+      envScene.background = new THREE.Color(0x181818);
 
       const shellGeo = new THREE.BoxGeometry(20, 12, 20);
       const shellMat = new THREE.MeshStandardMaterial({
-        color: 0x3b3e44,
-        roughness: 0.95,
+        color: 0x242424,
+        roughness: 0.96,
         metalness: 0.0,
         side: THREE.BackSide
       });
@@ -905,12 +904,12 @@
 
       const emitters = [
         // Потолочные нейтрально-белые светильники
-        { pos: [0, 5.7, 0], rot: [Math.PI / 2, 0, 0], size: [14, 14], color: 0xf7f9fc, mult: 1.75 },
-        // Мягкое отражение от стен
-        { pos: [9.6, 0.8, 0], rot: [0, -Math.PI / 2, 0], size: [14, 4.5], color: 0xcfd4dc, mult: 0.85 },
-        { pos: [-9.6, 0.8, 0], rot: [0, Math.PI / 2, 0], size: [14, 4.5], color: 0xc2c8d0, mult: 0.75 },
-        // Сдержанный отскок от пола, чтобы не пересвечивать потолок
-        { pos: [0, -5.7, 0], rot: [-Math.PI / 2, 0, 0], size: [14, 14], color: 0x2f3237, mult: 0.45 }
+        { pos: [0, 5.7, 0], rot: [Math.PI / 2, 0, 0], size: [14, 14], color: 0xffffff, mult: 1.15 },
+        // Мягкое нейтральное отражение стен
+        { pos: [9.6, 0.8, 0], rot: [0, -Math.PI / 2, 0], size: [14, 4.5], color: 0x999999, mult: 0.45 },
+        { pos: [-9.6, 0.8, 0], rot: [0, Math.PI / 2, 0], size: [14, 4.5], color: 0x8e8e8e, mult: 0.40 },
+        // Минимальный отскок снизу, чтобы потолок оставался тёмно-серым
+        { pos: [0, -5.7, 0], rot: [-Math.PI / 2, 0, 0], size: [14, 14], color: 0x1a1a1a, mult: 0.30 }
       ];
 
       const disposables = [shellGeo, shellMat];
@@ -937,42 +936,44 @@
     /* =========================================================================
        4. ОСВЕЩЕНИЕ ИНТЕРЬЕРА И ТЕНИ
        ========================================================================= */
-    const BASE_AMBIENT_INTENSITY = 0.07;
+    const BASE_AMBIENT_INTENSITY = 0.06;
     const BASE_HEMI_INTENSITY = 0.42;
-    const BASE_CEILING_DIR_INTENSITY = 0.52;
-    const BASE_SPOT_INTENSITY = 0.38;
+    const BASE_CEILING_DIR_INTENSITY = 0.36;
+    const BASE_SPOT_INTENSITY = 0.16;
 
-    // Минимальный общий свет, чтобы тени под партами и потолок сохраняли глубину
+    // Минимальный базовый свет без пересветов
     const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
     scene.add(ambientLight);
 
-    // Светлое верхнее полушарие (столешницы/пол) + тёмно-серое нижнее (потолок/низ парт)
-    const hemiLight = new THREE.HemisphereLight(0xf6f8fb, 0x34373d, BASE_HEMI_INTENSITY);
+    // Светлое нейтральное верхнее полушарие + сдержанное тёмно-серое нижнее (для тона потолка)
+    const hemiLight = new THREE.HemisphereLight(0xf6f5f2, 0x464646, BASE_HEMI_INTENSITY);
     hemiLight.position.set(0, 12, 0);
     scene.add(hemiLight);
 
-    // Основной верхне-боковой свет (управляется ползунками и задаёт мягкие диагональные тени)
-    const sunLight = new THREE.DirectionalLight(0xfffbf4, DEFAULT_LIGHTING.sunIntensity);
+    // Основной направленный свет через оконные проёмы (формирует диагональные лучи на полу и шкафу)
+    const sunLight = new THREE.DirectionalLight(0xfffaf0, DEFAULT_LIGHTING.sunIntensity);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(2048, 2048);
-    sunLight.shadow.bias = -0.00025;
-    sunLight.shadow.normalBias = 0.026;
+    sunLight.shadow.radius = 2.6;
+    sunLight.shadow.bias = -0.00035;
+    sunLight.shadow.normalBias = 0.032;
     scene.add(sunLight);
     scene.add(sunLight.target);
 
-    // Второй мягкий верхний потолочный свет с тенью (формирует мягкие двойные тени под партами и стульями)
-    const ceilingDirLight = new THREE.DirectionalLight(0xf5f8ff, BASE_CEILING_DIR_INTENSITY);
+    // Верхний рассеянный потолочный свет ВНУТРИ помещения (под потолком) — даёт мягкие тени под партами и стульями
+    const ceilingDirLight = new THREE.DirectionalLight(0xfafaf8, BASE_CEILING_DIR_INTENSITY);
     ceilingDirLight.castShadow = true;
     ceilingDirLight.shadow.mapSize.set(1024, 1024);
-    ceilingDirLight.shadow.bias = -0.0003;
-    ceilingDirLight.shadow.normalBias = 0.028;
+    ceilingDirLight.shadow.radius = 5.0;
+    ceilingDirLight.shadow.bias = -0.00045;
+    ceilingDirLight.shadow.normalBias = 0.025;
     scene.add(ceilingDirLight);
     scene.add(ceilingDirLight.target);
 
-    // 4 широких потолочных светильника строго вниз — дают мягкий градиент на стенах и затухание в углах, не засвечивая потолок
+    // 4 мягких потолочных прожектора вниз — создают естественный градиент на стенах и затухание в верхних углах
     const ceilingSpots = [];
     for (let i = 0; i < 4; i++) {
-      const spot = new THREE.SpotLight(0xfafcff, BASE_SPOT_INTENSITY, 12, Math.PI * 0.48, 1.0, 1.6);
+      const spot = new THREE.SpotLight(0xfcfbfa, BASE_SPOT_INTENSITY, 11, Math.PI * 0.45, 1.0, 1.5);
       spot.castShadow = false;
       scene.add(spot);
       scene.add(spot.target);
@@ -992,8 +993,8 @@
       roomBounds.getSize(size);
 
       const lampY = roomBounds.max.y - 0.14;
-      const dx = size.x * 0.22;
-      const dz = size.z * 0.26;
+      const dx = size.x * 0.23;
+      const dz = size.z * 0.27;
       const offsets = [
         [-dx, -dz],
         [ dx, -dz],
@@ -1017,8 +1018,10 @@
 
     function updateSunAndShadowBounds() {
       const center = new THREE.Vector3();
+      const size = new THREE.Vector3();
       const sphere = new THREE.Sphere();
       roomBounds.getCenter(center);
+      roomBounds.getSize(size);
       roomBounds.getBoundingSphere(sphere);
       const radius = Math.max(sphere.radius, 5.0);
 
@@ -1034,7 +1037,7 @@
       sunLight.target.position.copy(center);
       sunLight.target.updateMatrixWorld();
 
-      const d = radius * 1.04;
+      const d = radius * 1.05;
       sunLight.shadow.camera.left = -d;
       sunLight.shadow.camera.right = d;
       sunLight.shadow.camera.top = d;
@@ -1043,23 +1046,19 @@
       sunLight.shadow.camera.far = dist + radius * 1.6;
       sunLight.shadow.camera.updateProjectionMatrix();
 
-      // Второй потолочный источник направлен круто сверху с противоположной стороны
-      const oppAz = az + Math.PI;
-      const topEl = THREE.MathUtils.degToRad(76);
-      ceilingDirLight.position.set(
-        center.x + dist * Math.cos(topEl) * Math.sin(oppAz),
-        center.y + dist * Math.sin(topEl),
-        center.z + dist * Math.cos(topEl) * Math.cos(oppAz)
-      );
-      ceilingDirLight.target.position.copy(center);
+      // Потолочный источник ставим чуть ниже потолочных плит внутри комнаты — его не перекрывает крыша оболочки
+      const ceilY = roomBounds.max.y - 0.14;
+      ceilingDirLight.position.set(center.x + 0.25, ceilY, center.z + 0.25);
+      ceilingDirLight.target.position.set(center.x, roomBounds.min.y, center.z);
       ceilingDirLight.target.updateMatrixWorld();
 
-      ceilingDirLight.shadow.camera.left = -d;
-      ceilingDirLight.shadow.camera.right = d;
-      ceilingDirLight.shadow.camera.top = d;
-      ceilingDirLight.shadow.camera.bottom = -d;
-      ceilingDirLight.shadow.camera.near = Math.max(0.5, dist - radius * 1.5);
-      ceilingDirLight.shadow.camera.far = dist + radius * 1.6;
+      const cd = Math.max(size.x, size.z) * 0.58;
+      ceilingDirLight.shadow.camera.left = -cd;
+      ceilingDirLight.shadow.camera.right = cd;
+      ceilingDirLight.shadow.camera.top = cd;
+      ceilingDirLight.shadow.camera.bottom = -cd;
+      ceilingDirLight.shadow.camera.near = 0.05;
+      ceilingDirLight.shadow.camera.far = size.y + 1.2;
       ceilingDirLight.shadow.camera.updateProjectionMatrix();
 
       requestShadowUpdate();
@@ -1142,13 +1141,27 @@
       );
     }
 
-    function detectWindowWallSign(roomShellMesh) {
-      if (!roomShellMesh) return 1;
-
-      const raycaster = new THREE.Raycaster();
+    function detectWindowWallSign(modelRoot, roomShellMesh) {
       const center = new THREE.Vector3();
       roomBounds.getCenter(center);
 
+      // Точное определение по оконным рамам Cube010–Cube012
+      const winBox = new THREE.Box3();
+      modelRoot.traverse((obj) => {
+        const n = obj.name || '';
+        if (n === 'Cube010' || n === 'Cube011' || n === 'Cube012' || n === 'Cube.010' || n === 'Cube.011' || n === 'Cube.012') {
+          winBox.expandByObject(obj);
+        }
+      });
+      if (!winBox.isEmpty()) {
+        const wc = new THREE.Vector3();
+        winBox.getCenter(wc);
+        return wc.x >= center.x ? 1 : -1;
+      }
+
+      if (!roomShellMesh) return 1;
+
+      const raycaster = new THREE.Raycaster();
       const minZ = roomBounds.min.z + 1.4;
       const maxZ = roomBounds.max.z - 1.4;
       const heights = [1.45, 1.85, 2.25];
@@ -1156,50 +1169,20 @@
 
       const measureSide = (sign) => {
         let openRays = 0;
-        const hitXs = [];
         const dir = new THREE.Vector3(sign, 0, 0);
-
         for (let i = 0; i < samplesZ; i++) {
           const z = THREE.MathUtils.lerp(minZ, maxZ, i / (samplesZ - 1));
           for (let h = 0; h < heights.length; h++) {
             raycaster.set(new THREE.Vector3(center.x, heights[h], z), dir);
             const hits = raycaster.intersectObject(roomShellMesh, false);
-            if (!hits.length) {
-              openRays++;
-            } else {
-              hitXs.push(hits[0].point.x * sign);
-            }
+            if (!hits.length) openRays++;
           }
         }
-
-        let recessHits = 0;
-        if (hitXs.length > 3) {
-          const sorted = hitXs.slice().sort((a, b) => a - b);
-          const baseWallDist = sorted[Math.floor(sorted.length * 0.35)];
-          for (let i = 0; i < hitXs.length; i++) {
-            if (Math.abs(hitXs[i] - baseWallDist) > 0.08) recessHits++;
-          }
-        }
-
-        let wallVerts = 0;
-        const posAttr = roomShellMesh.geometry && roomShellMesh.geometry.attributes.position;
-        if (posAttr) {
-          const wallEdge = sign > 0 ? roomBounds.max.x : roomBounds.min.x;
-          const v = new THREE.Vector3();
-          for (let i = 0; i < posAttr.count; i++) {
-            v.fromBufferAttribute(posAttr, i).applyMatrix4(roomShellMesh.matrixWorld);
-            if (Math.abs(v.x - wallEdge) < 0.5 && v.y > 0.7 && v.y < 3.1) {
-              wallVerts++;
-            }
-          }
-        }
-
-        return openRays * 12 + recessHits * 3 + wallVerts * 0.1;
+        return openRays;
       };
 
       const scorePosX = measureSide(1);
       const scoreNegX = measureSide(-1);
-      if (Math.abs(scorePosX - scoreNegX) < 1.5) return 1;
       return scorePosX >= scoreNegX ? 1 : -1;
     }
 
@@ -1309,8 +1292,8 @@
 
       modelRoot.traverse((obj) => {
         const name = obj.name || '';
-        if (obj.isMesh && name === 'Plane') roomShell = obj;
-        if (name === 'Plane.002') boardNode = obj;
+        if (obj.isMesh && (name === 'Base003' || name === 'Base.003')) roomShell = obj;
+        if (name === 'Plane.002' || name === 'WhiteBoard') boardNode = obj;
         if (name === 'Cube.002' || name === 'Cube.004') studentNode = studentNode || obj;
         if (name === 'Cube.005' || name === 'Cube.006') teacherNodes.push(obj);
       });
@@ -1321,7 +1304,7 @@
       roomBounds.getCenter(roomCenter);
 
       const eyeY = Math.min(1.62, roomSize.y * 0.45);
-      const windowSign = detectWindowWallSign(roomShell);
+      const windowSign = detectWindowWallSign(modelRoot, roomShell);
 
       let frontSign = 1;
       if (boardNode) {
@@ -1331,7 +1314,7 @@
         frontSign = bCenter.z >= roomCenter.z ? 1 : -1;
       }
 
-      DEFAULT_LIGHTING.sunAzimuth = windowSign > 0 ? 72 : 288;
+      DEFAULT_LIGHTING.sunAzimuth = windowSign > 0 ? 69 : 291;
       lightState.sunAzimuth = DEFAULT_LIGHTING.sunAzimuth;
       dom.sliderSunAzimuth.value = String(lightState.sunAzimuth);
       dom.valSunAzimuth.textContent = lightState.sunAzimuth + '°';
@@ -1431,14 +1414,14 @@
         return;
       }
 
-      // Настройка PBR-материалов и теней: оболочка комнаты принимает тени, но не блокирует свет
+      // Настройка PBR-материалов и теней
       root.traverse((child) => {
         if (!child.isMesh) return;
 
-        const isShell = SHELL_NO_CAST_SHADOW.has(child.name);
         const isLamp = child.name === 'lamps';
+        const skipCast = NO_CAST_SHADOW.has(child.name);
 
-        child.castShadow = !isShell;
+        child.castShadow = !skipCast;
         child.receiveShadow = !isLamp;
 
         const mats = Array.isArray(child.material) ? child.material : [child.material];
@@ -1446,9 +1429,9 @@
           if (!mat) return;
           if (mat.name === 'LAMP') {
             if (mat.emissive) mat.emissive.setHex(0xffffff);
-            mat.emissiveIntensity = 3.0;
+            mat.emissiveIntensity = 2.8;
           } else {
-            if ('envMapIntensity' in mat) mat.envMapIntensity = 0.24;
+            if ('envMapIntensity' in mat) mat.envMapIntensity = 0.18;
             if ('roughness' in mat && mat.roughness === 0) mat.roughness = 0.65;
           }
           mat.needsUpdate = true;
@@ -1507,7 +1490,6 @@
           gltfLoader.parse(buffer, './', handleModelLoaded, handleModelError);
         })
         .catch(() => {
-          // Фолбэк на стандартный загрузчик
           gltfLoader.load(
             MODEL_URL,
             handleModelLoaded,
