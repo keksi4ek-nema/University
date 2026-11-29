@@ -1,0 +1,68 @@
+name: Bake 3D model in Blender
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: 'Количество сэмплов Cycles (48 — быстро и чисто, 64–96 — выше качество)'
+        required: true
+        default: '48'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  bake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install headless Blender dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libgl1 libegl1 xz-utils
+
+      - name: Download Blender 4.5 LTS
+        run: |
+          BASE_URL="https://download.blender.org/release/Blender4.5/"
+          TARBALL=$(curl -fsSL "$BASE_URL" | grep -oE 'blender-4\.5\.[0-9]+-linux-x64\.tar\.xz' | sort -V | tail -n 1)
+          if [ -z "$TARBALL" ]; then
+            echo "Не удалось найти архив Blender 4.5 LTS"
+            exit 1
+          fi
+          echo "Скачиваем $TARBALL..."
+          curl -fSL "${BASE_URL}${TARBALL}" -o /tmp/blender.tar.xz
+          mkdir -p /tmp/blender
+          tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
+          /tmp/blender/blender --version
+
+      - name: Bake lighting into model.glb
+        run: |
+          /tmp/blender/blender --background bake/classroom_2.0.blend \
+            --python bake/bake_classroom.py \
+            -- practice_of_educational_environment/model.glb \
+            --samples "${{ inputs.samples }}"
+          ls -lh practice_of_educational_environment/model.glb
+
+      - name: Upload baked model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baked-model-glb
+          path: practice_of_educational_environment/model.glb
+          retention-days: 7
+
+      - name: Commit baked model.glb to repository
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add practice_of_educational_environment/model.glb
+          if git diff --cached --quiet; then
+            echo "Изменений в model.glb нет."
+          else
+            git commit -m "Bake Cycles lighting into model.glb (${{ inputs.samples }} samples)"
+            git push
+          fi

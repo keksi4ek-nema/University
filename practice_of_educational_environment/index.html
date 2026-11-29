@@ -14,7 +14,7 @@
     'use strict';
     const MODEL_URL = './model.glb';
     const GZ_URL = './model.glb.gz';
-    const CACHE_NAME = 'classroom-model-cache-v1';
+    const CACHE_NAME = 'classroom-model-cache-v2';
 
     let progressCb = null;
     let lastProgress = { loaded: 0, total: 0, cached: false };
@@ -72,7 +72,10 @@
 
       let cache = null;
       try {
-        if ('caches' in window) cache = await caches.open(CACHE_NAME);
+        if ('caches' in window) {
+          caches.delete('classroom-model-cache-v1').catch(() => {});
+          cache = await caches.open(CACHE_NAME);
+        }
       } catch (_) {
         cache = null;
       }
@@ -89,9 +92,7 @@
             if (!headRes.ok) continue;
             remoteTag = headRes.headers.get('etag') || headRes.headers.get('last-modified') || '';
             remoteLen = Number(headRes.headers.get('content-length')) || 0;
-          } catch (_) {
-            // Если HEAD не поддерживается — пробуем обычный GET ниже
-          }
+          } catch (_) {}
 
           if (cache) {
             try {
@@ -141,10 +142,11 @@
   })();
   </script>
 
-  <!-- Three.js r147 + GSAP — строго с одного CDN, параллельная загрузка через defer -->
+  <!-- Three.js r147 + DRACOLoader + GSAP — строго с одного CDN -->
   <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/DRACOLoader.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
 
   <style>
@@ -176,7 +178,7 @@
       height: 100vh;
       height: 100dvh;
       overflow: hidden;
-      background: #454648;
+      background: #444547;
       color: var(--text-main);
       font-family: var(--font-sans);
       font-size: 13px;
@@ -450,48 +452,6 @@
       margin: 2px 0;
     }
 
-    .toggle-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 12.5px;
-      color: var(--text-main);
-    }
-
-    .switch-btn {
-      position: relative;
-      width: 40px;
-      height: 22px;
-      border-radius: 99px;
-      border: 1px solid var(--border-strong);
-      background: rgba(255, 255, 255, 0.14);
-      cursor: pointer;
-      transition: background 0.16s, border-color 0.16s;
-      flex-shrink: 0;
-    }
-
-    .switch-btn::after {
-      content: '';
-      position: absolute;
-      top: 2px;
-      left: 2px;
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background: #ffffff;
-      transition: transform 0.16s ease;
-    }
-
-    .switch-btn.on {
-      background: var(--accent);
-      border-color: var(--accent);
-    }
-
-    .switch-btn.on::after {
-      transform: translateX(18px);
-    }
-
     .segmented {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -665,59 +625,22 @@
       <div id="preset-list" class="preset-list"></div>
     </section>
 
-    <!-- Выпадающая вкладка «Рендер» -->
-    <section id="panel-render" class="dropdown-panel" aria-label="Настройки рендера и света">
-      <div class="panel-title">Освещение интерьера</div>
+    <!-- Выпадающая вкладка «Рендер» (для запечённого света Cycles) -->
+    <section id="panel-render" class="dropdown-panel" aria-label="Настройки отображения">
+      <div class="panel-title">Отображение сцены</div>
 
       <div class="control-group">
         <div class="control-label">
-          <span>Экспозиция</span>
-          <span id="val-exposure" class="control-val">0.84</span>
+          <span>Яркость</span>
+          <span id="val-exposure" class="control-val">1.00</span>
         </div>
-        <input id="slider-exposure" type="range" min="0.50" max="1.60" step="0.02" value="0.84" />
-      </div>
-
-      <div class="control-group">
-        <div class="control-label">
-          <span>Солнечный свет (из окон)</span>
-          <span id="val-sun-intensity" class="control-val">0.85</span>
-        </div>
-        <input id="slider-sun-intensity" type="range" min="0.00" max="3.00" step="0.05" value="0.85" />
-      </div>
-
-      <div class="control-group">
-        <div class="control-label">
-          <span>Направление солнца</span>
-          <span id="val-sun-azimuth" class="control-val">69°</span>
-        </div>
-        <input id="slider-sun-azimuth" type="range" min="0" max="360" step="1" value="69" />
-      </div>
-
-      <div class="control-group">
-        <div class="control-label">
-          <span>Высота солнца</span>
-          <span id="val-sun-elevation" class="control-val">26°</span>
-        </div>
-        <input id="slider-sun-elevation" type="range" min="8" max="80" step="1" value="26" />
-      </div>
-
-      <div class="control-group">
-        <div class="control-label">
-          <span>Заполняющий свет</span>
-          <span id="val-fill" class="control-val">1.00</span>
-        </div>
-        <input id="slider-fill" type="range" min="0.15" max="2.20" step="0.05" value="1.00" />
+        <input id="slider-exposure" type="range" min="0.60" max="1.40" step="0.02" value="1.00" />
       </div>
 
       <div class="divider"></div>
 
-      <div class="toggle-row">
-        <span>Мягкие тени</span>
-        <button id="btn-shadows" class="switch-btn on" type="button" role="switch" aria-checked="true" aria-label="Переключить тени"></button>
-      </div>
-
       <div class="control-group">
-        <div class="control-label"><span>Фон сцены</span></div>
+        <div class="control-label"><span>Фон за окнами</span></div>
         <div id="bg-mode-group" class="segmented">
           <button class="seg-btn active" type="button" data-bg="dark">Тёмный</button>
           <button class="seg-btn" type="button" data-bg="light">Светлый</button>
@@ -725,12 +648,12 @@
         </div>
       </div>
 
-      <button id="btn-reset-light" class="action-btn" type="button">
+      <button id="btn-reset-view-settings" class="action-btn" type="button">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
           <polyline points="1 4 1 10 7 10"/>
           <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
         </svg>
-        <span>Сбросить свет</span>
+        <span>Сбросить настройки</span>
       </button>
     </section>
   </div>
@@ -788,26 +711,10 @@
       }
     };
 
-    // Базовые настройки света, откалиброванные под рендер Blender
-    const DEFAULT_LIGHTING = {
-      exposure: 0.84,
-      sunIntensity: 0.85,
-      sunAzimuth: 69,
-      sunElevation: 26,
-      fillIntensity: 1.0,
-      shadows: true,
+    const DEFAULT_VIEW_SETTINGS = {
+      exposure: 1.00,
       bgMode: 'dark'
     };
-
-    // Потолок и пол не отбрасывают тень (с учётом удаления точек в GLTFLoader),
-    // а стены (Base003) и оконные рамы (Cube010-012) — отбрасывают, формируя лучи из окон
-    const NO_CAST_SHADOW = new Set([
-      'baza',
-      'peregorodkas',
-      'lamps',
-      'Base.002',
-      'Base002'
-    ]);
 
     /* =========================================================================
        2. ПРОВЕРКА ЗАВИСИМОСТЕЙ И DOM-ЭЛЕМЕНТЫ
@@ -825,16 +732,7 @@
       loaderText: document.getElementById('loader-text'),
       sliderExposure: document.getElementById('slider-exposure'),
       valExposure: document.getElementById('val-exposure'),
-      sliderSunIntensity: document.getElementById('slider-sun-intensity'),
-      valSunIntensity: document.getElementById('val-sun-intensity'),
-      sliderSunAzimuth: document.getElementById('slider-sun-azimuth'),
-      valSunAzimuth: document.getElementById('val-sun-azimuth'),
-      sliderSunElevation: document.getElementById('slider-sun-elevation'),
-      valSunElevation: document.getElementById('val-sun-elevation'),
-      sliderFill: document.getElementById('slider-fill'),
-      valFill: document.getElementById('val-fill'),
-      btnShadows: document.getElementById('btn-shadows'),
-      btnResetLight: document.getElementById('btn-reset-light')
+      btnResetSettings: document.getElementById('btn-reset-view-settings')
     };
 
     function showLoaderError(title, detail) {
@@ -853,13 +751,13 @@
     const HAS_GSAP = typeof gsap !== 'undefined';
 
     /* =========================================================================
-       3. СЦЕНА, КАМЕРА, PBR-РЕНДЕРЕР И НЕЙТРАЛЬНАЯ СРЕДА (PMREM)
+       3. СЦЕНА, КАМЕРА И РЕНДЕРЕР (ПОД ЗАПЕЧЁННЫЙ СВЕТ CYCLES)
        ========================================================================= */
     const scene = new THREE.Scene();
 
-    // Нейтральный тёмно-серый фон в окнах, как на рендере Blender (без синевы)
+    // Нейтральный тёмно-серый фон в окнах, как на рендерах Blender
     const BG_COLORS = {
-      dark: new THREE.Color(0x454648),
+      dark: new THREE.Color(0x444547),
       light: new THREE.Color(0xdce1e8),
       neutral: new THREE.Color(0x6c6e72)
     };
@@ -875,193 +773,70 @@
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputEncoding = THREE.sRGBEncoding;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = DEFAULT_LIGHTING.exposure;
-    renderer.shadowMap.enabled = true;
-    // PCFShadowMap поддерживает shadow.radius для мягкого размытия теней
-    renderer.shadowMap.type = THREE.PCFShadowMap;
-    // Статическая сцена: карты теней пересчитываются только при изменении света
-    renderer.shadowMap.autoUpdate = false;
+    // AgX/Filmic уже запечён в текстуры Blender; LinearToneMapping при 1.00 — 100% точная передача без искажений
+    renderer.toneMapping = THREE.LinearToneMapping;
+    renderer.toneMappingExposure = DEFAULT_VIEW_SETTINGS.exposure;
+    renderer.shadowMap.enabled = false;
     dom.viewport.appendChild(renderer.domElement);
 
-    // Строго нейтральная ахроматическая карта окружения (без синего оттенка)
-    function buildInteriorEnvironment() {
-      const pmrem = new THREE.PMREMGenerator(renderer);
-      pmrem.compileCubemapShader();
+    // Мягкий свет ТОЛЬКО для нескольких полупрозрачных PBR-деталей (BLEND_MODEL);
+    // запечённые KHR_materials_unlit материалы полностью игнорируют источники света сцены
+    const translucentFill = new THREE.HemisphereLight(0xffffff, 0x808080, 1.15);
+    scene.add(translucentFill);
 
-      const envScene = new THREE.Scene();
-      envScene.background = new THREE.Color(0x181818);
-
-      const shellGeo = new THREE.BoxGeometry(20, 12, 20);
-      const shellMat = new THREE.MeshStandardMaterial({
-        color: 0x242424,
-        roughness: 0.96,
-        metalness: 0.0,
-        side: THREE.BackSide
-      });
-      const shell = new THREE.Mesh(shellGeo, shellMat);
-      envScene.add(shell);
-
-      const emitters = [
-        // Потолочные нейтрально-белые светильники
-        { pos: [0, 5.7, 0], rot: [Math.PI / 2, 0, 0], size: [14, 14], color: 0xffffff, mult: 1.15 },
-        // Мягкое нейтральное отражение стен
-        { pos: [9.6, 0.8, 0], rot: [0, -Math.PI / 2, 0], size: [14, 4.5], color: 0x999999, mult: 0.45 },
-        { pos: [-9.6, 0.8, 0], rot: [0, Math.PI / 2, 0], size: [14, 4.5], color: 0x8e8e8e, mult: 0.40 },
-        // Минимальный отскок снизу, чтобы потолок оставался тёмно-серым
-        { pos: [0, -5.7, 0], rot: [-Math.PI / 2, 0, 0], size: [14, 14], color: 0x1a1a1a, mult: 0.30 }
-      ];
-
-      const disposables = [shellGeo, shellMat];
-      emitters.forEach((p) => {
-        const g = new THREE.PlaneGeometry(p.size[0], p.size[1]);
-        const c = new THREE.Color(p.color).multiplyScalar(p.mult);
-        const m = new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide });
-        const mesh = new THREE.Mesh(g, m);
-        mesh.position.set(p.pos[0], p.pos[1], p.pos[2]);
-        mesh.rotation.set(p.rot[0], p.rot[1], p.rot[2]);
-        envScene.add(mesh);
-        disposables.push(g, m);
-      });
-
-      const rt = pmrem.fromScene(envScene, 0.06);
-      disposables.forEach((item) => item.dispose());
-      pmrem.dispose();
-      return rt;
-    }
-
-    const envRenderTarget = buildInteriorEnvironment();
-    scene.environment = envRenderTarget.texture;
+    const viewState = { ...DEFAULT_VIEW_SETTINGS };
 
     /* =========================================================================
-       4. ОСВЕЩЕНИЕ ИНТЕРЬЕРА И ТЕНИ
+       4. ВНУТРЕННИЕ ГРАНИЦЫ КАМЕРЫ (ЗАЩИТА ОТ ВЫХОДА ЗА СТЕНЫ)
        ========================================================================= */
-    const BASE_AMBIENT_INTENSITY = 0.06;
-    const BASE_HEMI_INTENSITY = 0.42;
-    const BASE_CEILING_DIR_INTENSITY = 0.36;
-    const BASE_SPOT_INTENSITY = 0.16;
-
-    // Минимальный базовый свет без пересветов
-    const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
-    scene.add(ambientLight);
-
-    // Светлое нейтральное верхнее полушарие + сдержанное тёмно-серое нижнее (для тона потолка)
-    const hemiLight = new THREE.HemisphereLight(0xf6f5f2, 0x464646, BASE_HEMI_INTENSITY);
-    hemiLight.position.set(0, 12, 0);
-    scene.add(hemiLight);
-
-    // Основной направленный свет через оконные проёмы (формирует диагональные лучи на полу и шкафу)
-    const sunLight = new THREE.DirectionalLight(0xfffaf0, DEFAULT_LIGHTING.sunIntensity);
-    sunLight.castShadow = true;
-    sunLight.shadow.mapSize.set(2048, 2048);
-    sunLight.shadow.radius = 2.6;
-    sunLight.shadow.bias = -0.00035;
-    sunLight.shadow.normalBias = 0.032;
-    scene.add(sunLight);
-    scene.add(sunLight.target);
-
-    // Верхний рассеянный потолочный свет ВНУТРИ помещения (под потолком) — даёт мягкие тени под партами и стульями
-    const ceilingDirLight = new THREE.DirectionalLight(0xfafaf8, BASE_CEILING_DIR_INTENSITY);
-    ceilingDirLight.castShadow = true;
-    ceilingDirLight.shadow.mapSize.set(1024, 1024);
-    ceilingDirLight.shadow.radius = 5.0;
-    ceilingDirLight.shadow.bias = -0.00045;
-    ceilingDirLight.shadow.normalBias = 0.025;
-    scene.add(ceilingDirLight);
-    scene.add(ceilingDirLight.target);
-
-    // 4 мягких потолочных прожектора вниз — создают естественный градиент на стенах и затухание в верхних углах
-    const ceilingSpots = [];
-    for (let i = 0; i < 4; i++) {
-      const spot = new THREE.SpotLight(0xfcfbfa, BASE_SPOT_INTENSITY, 11, Math.PI * 0.45, 1.0, 1.5);
-      spot.castShadow = false;
-      scene.add(spot);
-      scene.add(spot.target);
-      ceilingSpots.push(spot);
-    }
-
-    const lightState = { ...DEFAULT_LIGHTING };
     const roomBounds = new THREE.Box3(
       new THREE.Vector3(-4.52, 0, -7.87),
       new THREE.Vector3(4.52, 3.65, 7.87)
     );
+    const cameraBounds = new THREE.Box3(
+      new THREE.Vector3(-3.9, 0.4, -7.3),
+      new THREE.Vector3(3.7, 3.25, 7.3)
+    );
+    const targetBounds = new THREE.Box3(
+      new THREE.Vector3(-3.85, 0.45, -7.25),
+      new THREE.Vector3(3.65, 3.2, 7.25)
+    );
 
-    function updateCeilingSpots() {
-      const center = new THREE.Vector3();
-      const size = new THREE.Vector3();
-      roomBounds.getCenter(center);
-      roomBounds.getSize(size);
+    function computeInteriorCameraBounds(modelRoot) {
+      let floorBox = null;
+      let ceilingBottomY = roomBounds.max.y;
 
-      const lampY = roomBounds.max.y - 0.14;
-      const dx = size.x * 0.23;
-      const dz = size.z * 0.27;
-      const offsets = [
-        [-dx, -dz],
-        [ dx, -dz],
-        [-dx,  dz],
-        [ dx,  dz]
-      ];
-
-      ceilingSpots.forEach((spot, idx) => {
-        const [ox, oz] = offsets[idx];
-        spot.position.set(center.x + ox, lampY, center.z + oz);
-        spot.target.position.set(center.x + ox, roomBounds.min.y, center.z + oz);
-        spot.target.updateMatrixWorld();
+      modelRoot.traverse((obj) => {
+        if (!obj.isMesh) return;
+        const name = obj.name || '';
+        if (name === 'Base002' || name === 'Base.002') {
+          floorBox = new THREE.Box3().setFromObject(obj);
+        }
+        if (name === 'baza' || name === 'peregorodkas') {
+          const b = new THREE.Box3().setFromObject(obj);
+          if (!b.isEmpty()) ceilingBottomY = Math.min(ceilingBottomY, b.min.y);
+        }
       });
-    }
 
-    function requestShadowUpdate() {
-      sunLight.shadow.needsUpdate = true;
-      ceilingDirLight.shadow.needsUpdate = true;
-      renderer.shadowMap.needsUpdate = true;
-    }
+      const base = (floorBox && !floorBox.isEmpty()) ? floorBox : roomBounds;
+      const padX = 0.55;
+      const padZ = 0.55;
+      const padFloor = 0.40;
+      const padCeil = 0.35;
 
-    function updateSunAndShadowBounds() {
-      const center = new THREE.Vector3();
-      const size = new THREE.Vector3();
-      const sphere = new THREE.Sphere();
-      roomBounds.getCenter(center);
-      roomBounds.getSize(size);
-      roomBounds.getBoundingSphere(sphere);
-      const radius = Math.max(sphere.radius, 5.0);
-
-      const az = THREE.MathUtils.degToRad(lightState.sunAzimuth);
-      const el = THREE.MathUtils.degToRad(lightState.sunElevation);
-      const dist = radius * 2.2;
-
-      sunLight.position.set(
-        center.x + dist * Math.cos(el) * Math.sin(az),
-        center.y + dist * Math.sin(el),
-        center.z + dist * Math.cos(el) * Math.cos(az)
+      cameraBounds.min.set(
+        base.min.x + padX,
+        base.min.y + padFloor,
+        base.min.z + padZ
       );
-      sunLight.target.position.copy(center);
-      sunLight.target.updateMatrixWorld();
+      cameraBounds.max.set(
+        base.max.x - padX,
+        Math.max(base.min.y + padFloor + 0.5, ceilingBottomY - padCeil),
+        base.max.z - padZ
+      );
 
-      const d = radius * 1.05;
-      sunLight.shadow.camera.left = -d;
-      sunLight.shadow.camera.right = d;
-      sunLight.shadow.camera.top = d;
-      sunLight.shadow.camera.bottom = -d;
-      sunLight.shadow.camera.near = Math.max(0.5, dist - radius * 1.5);
-      sunLight.shadow.camera.far = dist + radius * 1.6;
-      sunLight.shadow.camera.updateProjectionMatrix();
-
-      // Потолочный источник ставим чуть ниже потолочных плит внутри комнаты — его не перекрывает крыша оболочки
-      const ceilY = roomBounds.max.y - 0.14;
-      ceilingDirLight.position.set(center.x + 0.25, ceilY, center.z + 0.25);
-      ceilingDirLight.target.position.set(center.x, roomBounds.min.y, center.z);
-      ceilingDirLight.target.updateMatrixWorld();
-
-      const cd = Math.max(size.x, size.z) * 0.58;
-      ceilingDirLight.shadow.camera.left = -cd;
-      ceilingDirLight.shadow.camera.right = cd;
-      ceilingDirLight.shadow.camera.top = cd;
-      ceilingDirLight.shadow.camera.bottom = -cd;
-      ceilingDirLight.shadow.camera.near = 0.05;
-      ceilingDirLight.shadow.camera.far = size.y + 1.2;
-      ceilingDirLight.shadow.camera.updateProjectionMatrix();
-
-      requestShadowUpdate();
+      targetBounds.min.copy(cameraBounds.min).addScalar(0.05);
+      targetBounds.max.copy(cameraBounds.max).subScalar(0.05);
     }
 
     /* =========================================================================
@@ -1131,7 +906,7 @@
     }
 
     /* =========================================================================
-       6. АВТОАНАЛИЗ ГЕОМЕТРИИ МОДЕЛИ
+       6. АВТОАНАЛИЗ ГЕОМЕТРИИ МОДЕЛИ ДЛЯ ПРЕСЕТОВ КАМЕРЫ
        ========================================================================= */
     function clampInsideRoom(vec, marginXZ = 0.55, minY = 0.45, marginTop = 0.35) {
       return new THREE.Vector3(
@@ -1145,7 +920,6 @@
       const center = new THREE.Vector3();
       roomBounds.getCenter(center);
 
-      // Точное определение по оконным рамам Cube010–Cube012
       const winBox = new THREE.Box3();
       modelRoot.traverse((obj) => {
         const n = obj.name || '';
@@ -1181,9 +955,7 @@
         return openRays;
       };
 
-      const scorePosX = measureSide(1);
-      const scoreNegX = measureSide(-1);
-      return scorePosX >= scoreNegX ? 1 : -1;
+      return measureSide(1) >= measureSide(-1) ? 1 : -1;
     }
 
     function findRepresentativeStudentDesk(studentNode, fallbackBox) {
@@ -1294,8 +1066,8 @@
         const name = obj.name || '';
         if (obj.isMesh && (name === 'Base003' || name === 'Base.003')) roomShell = obj;
         if (name === 'Plane.002' || name === 'WhiteBoard') boardNode = obj;
-        if (name === 'Cube.002' || name === 'Cube.004') studentNode = studentNode || obj;
-        if (name === 'Cube.005' || name === 'Cube.006') teacherNodes.push(obj);
+        if (name === 'Cube.002' || name === 'Cube.004' || name === 'Cube002' || name === 'Cube004') studentNode = studentNode || obj;
+        if (name === 'Cube.005' || name === 'Cube.006' || name === 'Prepod_Table') teacherNodes.push(obj);
       });
 
       const roomSize = new THREE.Vector3();
@@ -1313,11 +1085,6 @@
         bBox.getCenter(bCenter);
         frontSign = bCenter.z >= roomCenter.z ? 1 : -1;
       }
-
-      DEFAULT_LIGHTING.sunAzimuth = windowSign > 0 ? 69 : 291;
-      lightState.sunAzimuth = DEFAULT_LIGHTING.sunAzimuth;
-      dom.sliderSunAzimuth.value = String(lightState.sunAzimuth);
-      dom.valSunAzimuth.textContent = lightState.sunAzimuth + '°';
 
       if (CAMERA_PRESETS.overview.autoFit) {
         const pos = clampInsideRoom(new THREE.Vector3(
@@ -1400,12 +1167,17 @@
     }
 
     /* =========================================================================
-       7. АВТОЗАГРУЗКА 3D-МОДЕЛИ (ЧЕРЕЗ РАННИЙ PRELOAD / CACHE API)
+       7. АВТОЗАГРУЗКА ЗАПЕЧЁННОЙ 3D-МОДЕЛИ (DRACO + PRELOAD + CACHE API)
        ========================================================================= */
     const modelGroup = new THREE.Group();
     scene.add(modelGroup);
 
     const gltfLoader = new THREE.GLTFLoader();
+    if (typeof THREE.DRACOLoader !== 'undefined') {
+      const dracoLoader = new THREE.DRACOLoader();
+      dracoLoader.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/libs/draco/gltf/');
+      gltfLoader.setDRACOLoader(dracoLoader);
+    }
 
     function handleModelLoaded(gltf) {
       const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
@@ -1414,25 +1186,15 @@
         return;
       }
 
-      // Настройка PBR-материалов и теней
+      const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
       root.traverse((child) => {
         if (!child.isMesh) return;
-
-        const isLamp = child.name === 'lamps';
-        const skipCast = NO_CAST_SHADOW.has(child.name);
-
-        child.castShadow = !skipCast;
-        child.receiveShadow = !isLamp;
-
         const mats = Array.isArray(child.material) ? child.material : [child.material];
         mats.forEach((mat) => {
           if (!mat) return;
-          if (mat.name === 'LAMP') {
-            if (mat.emissive) mat.emissive.setHex(0xffffff);
-            mat.emissiveIntensity = 2.8;
-          } else {
-            if ('envMapIntensity' in mat) mat.envMapIntensity = 0.18;
-            if ('roughness' in mat && mat.roughness === 0) mat.roughness = 0.65;
+          if (mat.map) {
+            mat.map.anisotropy = maxAniso;
+            mat.map.needsUpdate = true;
           }
           mat.needsUpdate = true;
         });
@@ -1448,15 +1210,12 @@
       modelGroup.updateMatrixWorld(true);
 
       roomBounds.setFromObject(modelGroup);
+      computeInteriorCameraBounds(modelGroup);
       calibratePresetsFromModel(modelGroup);
-      updateCeilingSpots();
-      updateSunAndShadowBounds();
 
       flyToPreset('overview', 0);
 
-      // Предварительная компиляция шейдеров и один рендер теней до скрытия лоадера
       renderer.compile(scene, camera);
-      requestShadowUpdate();
       renderer.render(scene, camera);
 
       dom.loaderOverlay.classList.add('hidden');
@@ -1572,105 +1331,34 @@
 
     renderPresetButtons();
 
-    function applyFillLight(factor) {
-      hemiLight.intensity = BASE_HEMI_INTENSITY * factor;
-      ambientLight.intensity = BASE_AMBIENT_INTENSITY * factor;
-      ceilingDirLight.intensity = BASE_CEILING_DIR_INTENSITY * factor;
-      ceilingSpots.forEach((spot) => {
-        spot.intensity = BASE_SPOT_INTENSITY * factor;
-      });
-    }
-
     function applyBackground(mode) {
-      lightState.bgMode = mode;
+      viewState.bgMode = mode;
       scene.background = BG_COLORS[mode] || BG_COLORS.dark;
       document.querySelectorAll('#bg-mode-group .seg-btn').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.bg === mode);
       });
     }
 
-    function applyShadowsEnabled(enabled) {
-      lightState.shadows = enabled;
-      renderer.shadowMap.enabled = enabled;
-      sunLight.castShadow = enabled;
-      ceilingDirLight.castShadow = enabled;
-      dom.btnShadows.classList.toggle('on', enabled);
-      dom.btnShadows.setAttribute('aria-checked', String(enabled));
-
-      modelGroup.traverse((obj) => {
-        if (obj.isMesh && obj.material) {
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          mats.forEach((m) => { if (m) m.needsUpdate = true; });
-        }
-      });
-      requestShadowUpdate();
-    }
-
-    function syncLightingUI() {
-      dom.sliderExposure.value = String(lightState.exposure);
-      dom.valExposure.textContent = lightState.exposure.toFixed(2);
-      renderer.toneMappingExposure = lightState.exposure;
-
-      dom.sliderSunIntensity.value = String(lightState.sunIntensity);
-      dom.valSunIntensity.textContent = lightState.sunIntensity.toFixed(2);
-      sunLight.intensity = lightState.sunIntensity;
-
-      dom.sliderSunAzimuth.value = String(lightState.sunAzimuth);
-      dom.valSunAzimuth.textContent = lightState.sunAzimuth + '°';
-
-      dom.sliderSunElevation.value = String(lightState.sunElevation);
-      dom.valSunElevation.textContent = lightState.sunElevation + '°';
-
-      dom.sliderFill.value = String(lightState.fillIntensity);
-      dom.valFill.textContent = lightState.fillIntensity.toFixed(2);
-      applyFillLight(lightState.fillIntensity);
-
-      applyShadowsEnabled(lightState.shadows);
-      applyBackground(lightState.bgMode);
-      updateSunAndShadowBounds();
+    function syncViewUI() {
+      dom.sliderExposure.value = String(viewState.exposure);
+      dom.valExposure.textContent = viewState.exposure.toFixed(2);
+      renderer.toneMappingExposure = viewState.exposure;
+      applyBackground(viewState.bgMode);
     }
 
     dom.sliderExposure.addEventListener('input', (e) => {
-      lightState.exposure = Number(e.target.value);
-      dom.valExposure.textContent = lightState.exposure.toFixed(2);
-      renderer.toneMappingExposure = lightState.exposure;
-    });
-
-    dom.sliderSunIntensity.addEventListener('input', (e) => {
-      lightState.sunIntensity = Number(e.target.value);
-      dom.valSunIntensity.textContent = lightState.sunIntensity.toFixed(2);
-      sunLight.intensity = lightState.sunIntensity;
-    });
-
-    dom.sliderSunAzimuth.addEventListener('input', (e) => {
-      lightState.sunAzimuth = Number(e.target.value);
-      dom.valSunAzimuth.textContent = lightState.sunAzimuth + '°';
-      updateSunAndShadowBounds();
-    });
-
-    dom.sliderSunElevation.addEventListener('input', (e) => {
-      lightState.sunElevation = Number(e.target.value);
-      dom.valSunElevation.textContent = lightState.sunElevation + '°';
-      updateSunAndShadowBounds();
-    });
-
-    dom.sliderFill.addEventListener('input', (e) => {
-      lightState.fillIntensity = Number(e.target.value);
-      dom.valFill.textContent = lightState.fillIntensity.toFixed(2);
-      applyFillLight(lightState.fillIntensity);
-    });
-
-    dom.btnShadows.addEventListener('click', () => {
-      applyShadowsEnabled(!lightState.shadows);
+      viewState.exposure = Number(e.target.value);
+      dom.valExposure.textContent = viewState.exposure.toFixed(2);
+      renderer.toneMappingExposure = viewState.exposure;
     });
 
     document.querySelectorAll('#bg-mode-group .seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => applyBackground(btn.dataset.bg));
     });
 
-    dom.btnResetLight.addEventListener('click', () => {
-      Object.assign(lightState, DEFAULT_LIGHTING);
-      syncLightingUI();
+    dom.btnResetSettings.addEventListener('click', () => {
+      Object.assign(viewState, DEFAULT_VIEW_SETTINGS);
+      syncViewUI();
     });
 
     dom.btnSnapshot.addEventListener('click', () => {
@@ -1683,7 +1371,7 @@
       link.click();
     });
 
-    syncLightingUI();
+    syncViewUI();
 
     /* =========================================================================
        9. АДАПТАЦИЯ РАЗМЕРА И ЦИКЛ РЕНДЕРА
@@ -1703,19 +1391,43 @@
     }
     handleResize();
 
+    function clampRayToBox(origin, point, box) {
+      let tMin = 1.0;
+      const dx = point.x - origin.x;
+      const dy = point.y - origin.y;
+      const dz = point.z - origin.z;
+
+      if (dx > 1e-6 && point.x > box.max.x) tMin = Math.min(tMin, (box.max.x - origin.x) / dx);
+      else if (dx < -1e-6 && point.x < box.min.x) tMin = Math.min(tMin, (box.min.x - origin.x) / dx);
+
+      if (dy > 1e-6 && point.y > box.max.y) tMin = Math.min(tMin, (box.max.y - origin.y) / dy);
+      else if (dy < -1e-6 && point.y < box.min.y) tMin = Math.min(tMin, (box.min.y - origin.y) / dy);
+
+      if (dz > 1e-6 && point.z > box.max.z) tMin = Math.min(tMin, (box.max.z - origin.z) / dz);
+      else if (dz < -1e-6 && point.z < box.min.z) tMin = Math.min(tMin, (box.min.z - origin.z) / dz);
+
+      if (tMin < 1.0) {
+        tMin = Math.max(0.0, tMin);
+        point.set(
+          origin.x + dx * tMin,
+          origin.y + dy * tMin,
+          origin.z + dz * tMin
+        );
+        return true;
+      }
+      return false;
+    }
+
     function animate() {
       requestAnimationFrame(animate);
       controls.update();
 
-      const padXZ = 0.35;
-      const padY = 0.25;
-      camera.position.x = THREE.MathUtils.clamp(camera.position.x, roomBounds.min.x + padXZ, roomBounds.max.x - padXZ);
-      camera.position.y = THREE.MathUtils.clamp(camera.position.y, roomBounds.min.y + padY, roomBounds.max.y - padY);
-      camera.position.z = THREE.MathUtils.clamp(camera.position.z, roomBounds.min.z + padXZ, roomBounds.max.z - padXZ);
-
-      controls.target.x = THREE.MathUtils.clamp(controls.target.x, roomBounds.min.x + 0.15, roomBounds.max.x - 0.15);
-      controls.target.y = THREE.MathUtils.clamp(controls.target.y, roomBounds.min.y + 0.15, roomBounds.max.y - 0.15);
-      controls.target.z = THREE.MathUtils.clamp(controls.target.z, roomBounds.min.z + 0.15, roomBounds.max.z - 0.15);
+      controls.target.clamp(targetBounds.min, targetBounds.max);
+      const clamped = clampRayToBox(controls.target, camera.position, cameraBounds);
+      camera.position.clamp(cameraBounds.min, cameraBounds.max);
+      if (clamped) {
+        camera.lookAt(controls.target);
+      }
 
       renderer.render(scene, camera);
     }
