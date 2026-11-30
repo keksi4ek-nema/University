@@ -20,12 +20,13 @@ DEFAULT_SAMPLES = 24
 JPEG_QUALITY = 88
 ENABLE_DRACO = True
 
-# Зазор tile_pad_px=6 (12 px между соседними объектами) > 2 * bake.margin(3 px) -> 0% протекания цвета
+# Зазор 2*tile_pad_px > 2*margin -> 0% протекания цвета между объектами
 ATLAS_CONFIG = {
-    "room":      {"res": 2048, "margin": 3, "tile_pad_px": 6},
-    "furniture": {"res": 2048, "margin": 3, "tile_pad_px": 6},
-    "posters":   {"res": 2048, "margin": 3, "tile_pad_px": 6},
-    "details":   {"res": 1024, "margin": 2, "tile_pad_px": 5},
+    "room":      {"res": 2048, "margin": 5, "tile_pad_px": 7},
+    "furniture": {"res": 2048, "margin": 5, "tile_pad_px": 7},
+    "desks":     {"res": 2048, "margin": 8, "tile_pad_px": 10},
+    "posters":   {"res": 2048, "margin": 5, "tile_pad_px": 7},
+    "details":   {"res": 1024, "margin": 3, "tile_pad_px": 5},
 }
 
 # Приоритет плотности пикселей для ключевых объектов сцены
@@ -38,8 +39,11 @@ HERO_BOOST = {
     "Prepod_Table": 2.8,
     "Prepod_Table.001": 1.4,
     "Cube.024": 1.6,
-    "Chairs.001": 1.5,
-    "Cube.004": 1.4,
+    "Chairs": 0.04,
+    "Chairs.003": 0.04,
+    "Chairs.001": 2.2,
+    "Chairs.002": 1.6,
+    "Cube.004": 1.8,
     "sit": 3.0,
     "back": 3.0,
     "Plane.007": 2.0,
@@ -175,9 +179,11 @@ def classify_object(obj):
                 "Ruler", "Treugol", "Cylinder", "Cube.005", "Icosphere",
                 "for_hand", "for_hand.001", "for_hand.002"):
         return "posters"
+    if name in ("Cube.024", "Cube.025"):
+        return "desks"
     if name in ("Big_Shkaf", "Shkaf", "Prepod_Table", "Prepod_Table.001",
                 "Chairs", "Chairs.001", "Chairs.002", "Chairs.003",
-                "Cube.002", "Cube.004", "Cube.024", "Cube.025",
+                "Cube.002", "Cube.004",
                 "Cube", "Cube.001", "Cube.003", "Cube.006", "Cube.013",
                 "PC", "keyboard", "mice", "mmonitor", "leg", "screen",
                 "legs", "sit", "back", "hand", "metal", "plastic_sit", "circle_legs", "STOYAK"):
@@ -281,9 +287,9 @@ def configure_cycles(scene, samples, use_denoise=True):
 
     scene.render.use_persistent_data = False
     scene.cycles.samples = samples
-    # 1 мягкий диффузный отскок: свет совпадает с рендерами и печётся ~на 45% быстрее
-    scene.cycles.max_bounces = 3
-    scene.cycles.diffuse_bounces = 1
+    # 2 диффузных отскока: тёплый отражённый свет под партами и на стульях как на рендере
+    scene.cycles.max_bounces = 4
+    scene.cycles.diffuse_bounces = 2
     scene.cycles.glossy_bounces = 0
     scene.cycles.transmission_bounces = 1
     scene.cycles.transparent_max_bounces = 2
@@ -338,8 +344,8 @@ def recreate_lights_and_world(scene, lights_json):
     nt.nodes.clear()
     bg = nt.nodes.new("ShaderNodeBackground")
     out = nt.nodes.new("ShaderNodeOutputWorld")
-    bg.inputs["Color"].default_value = (0.35, 0.35, 0.35, 1.0)
-    bg.inputs["Strength"].default_value = 0.06
+    bg.inputs["Color"].default_value = (0.42, 0.42, 0.42, 1.0)
+    bg.inputs["Strength"].default_value = 0.09
     nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
 
     created = 0
@@ -404,19 +410,22 @@ def normalize_imported_meshes():
         if has_scale:
             scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
             bmesh.ops.transform(bm, matrix=scale_mat, verts=bm.verts)
+            # При отрицательном определителе scale bmesh.ops.transform выворачивает нормали наизнанку —
+            # всегда возвращаем их обратно (чинит чёрные стулья Chairs.001 / Chairs.002 и Lamp)
+            if scale.x * scale.y * scale.z < 0.0:
+                for face in bm.faces:
+                    face.normal_flip()
+                fixed_normals.append(f"{obj.name}(neg_scale)")
             obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
             changed = True
         else:
             obj.matrix_world = world_mat
 
-        # Для твёрдых тел проверяем фактический знак объёма после применения масштаба
-        if obj.name not in OPEN_OR_INWARD_SHELLS:
-            vol = bm.calc_volume(signed=True)
-            if vol < -1e-6:
-                for face in bm.faces:
-                    face.normal_flip()
-                fixed_normals.append(obj.name)
-                changed = True
+        # Точечно пересчитываем наружные нормали только на мешах с вывернутыми подкомпонентами
+        if obj.name in ("Cube.002", "circle_legs"):
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            fixed_normals.append(f"{obj.name}(recalc)")
+            changed = True
 
         if changed:
             bm.to_mesh(obj.data)
@@ -460,7 +469,7 @@ def prepare_materials_for_diffuse_bake(mesh_objs):
 
     ceiling_tweaks = {
         "baza": (0.28, 0.28, 0.28, 1.0),
-        "peregorodkas": (0.18, 0.18, 0.18, 1.0),
+        "peregorodkas": (0.24, 0.24, 0.24, 1.0),
     }
     for obj in mesh_objs:
         if obj.name in ceiling_tweaks and obj.data.materials:
@@ -808,7 +817,7 @@ def run_bake42(source_glb, lights_json, out_glb, samples, use_denoise=True):
 
     lamp_objs = []
     blend_objs = []
-    groups = {"room": [], "furniture": [], "posters": [], "details": []}
+    groups = {"room": [], "furniture": [], "desks": [], "posters": [], "details": []}
 
     for obj in mesh_objs:
         if is_lamp_object(obj):
