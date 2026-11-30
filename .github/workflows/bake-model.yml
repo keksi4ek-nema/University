@@ -25,89 +25,51 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libgl1 libegl1 xz-utils
 
-      - name: Download Blender 4.5 LTS
+      - name: Download Blender 4.5 LTS (extract) & Blender 4.2 LTS (Cycles bake)
         run: |
-          BASE_URL="https://download.blender.org/release/Blender4.5/"
-          TARBALL=$(curl -fsSL "$BASE_URL" | grep -oE 'blender-4\.5\.[0-9]+-linux-x64\.tar\.xz' | sort -V | tail -n 1)
-          test -n "$TARBALL" || { echo "Не удалось найти архив Blender 4.5 LTS"; exit 1; }
-          curl -fSL "${BASE_URL}${TARBALL}" -o /tmp/blender.tar.xz
-          mkdir -p /tmp/blender
-          tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
-          /tmp/blender/blender --version
+          set -euo pipefail
+          BASE45="https://download.blender.org/release/Blender4.5/"
+          TAR45=$(curl -fsSL "$BASE45" | grep -oE 'blender-4\.5\.[0-9]+-linux-x64\.tar\.xz' | sort -V | tail -n 1)
+          test -n "$TAR45" || { echo "Не найден архив Blender 4.5"; exit 1; }
+          curl -fSL "${BASE45}${TAR45}" -o /tmp/blender45.tar.xz
+          mkdir -p /tmp/blender45
+          tar -xf /tmp/blender45.tar.xz -C /tmp/blender45 --strip-components=1
 
-      - name: Prepare, smoke-test and bake model.glb
+          BASE42="https://download.blender.org/release/Blender4.2/"
+          TAR42=$(curl -fsSL "$BASE42" | grep -oE 'blender-4\.2\.[0-9]+-linux-x64\.tar\.xz' | sort -V | tail -n 1)
+          test -n "$TAR42" || { echo "Не найден архив Blender 4.2"; exit 1; }
+          curl -fSL "${BASE42}${TAR42}" -o /tmp/blender42.tar.xz
+          mkdir -p /tmp/blender42
+          tar -xf /tmp/blender42.tar.xz -C /tmp/blender42 --strip-components=1
+
+          /tmp/blender45/blender --version | head -n 1
+          /tmp/blender42/blender --version | head -n 1
+
+      - name: Extract geometry/lights (4.5) and bake Cycles (4.2 LTS)
         run: |
           set -euo pipefail
           test -f bake/classroom_2.0.blend || { echo "Не найден bake/classroom_2.0.blend"; exit 1; }
           test -f bake/bake_classroom.py || { echo "Не найден bake/bake_classroom.py"; exit 1; }
-          rm -f practice_of_educational_environment/model.glb /tmp/prepared.blend /tmp/*.crash.txt
+          rm -f practice_of_educational_environment/model.glb /tmp/source.glb /tmp/lights.json /tmp/*.crash.txt
 
-          # Фаза 1: очистка, триангуляция, UV-развёртка -> чистый /tmp/prepared.blend
-          /tmp/blender/blender --background bake/classroom_2.0.blend \
+          echo "=== Этап 1: Экспорт чистой геометрии и света через Blender 4.5 ==="
+          /tmp/blender45/blender --background bake/classroom_2.0.blend \
             --python-exit-code 1 \
             --python bake/bake_classroom.py \
-            -- --phase prepare --prepared /tmp/prepared.blend
+            -- --phase extract --source-glb /tmp/source.glb --lights-json /tmp/lights.json
 
-          test -s /tmp/prepared.blend || { echo "Не удалось создать /tmp/prepared.blend"; exit 1; }
+          test -s /tmp/source.glb || { echo "Не создан /tmp/source.glb"; exit 1; }
+          test -s /tmp/lights.json || { echo "Не создан /tmp/lights.json"; exit 1; }
 
-          run_smoke() {
-            local bin="$1"
-            local extra="$2"
-            rm -f /tmp/*.crash.txt
-            "$bin" --background /tmp/prepared.blend \
-              --python-exit-code 1 \
-              --python bake/bake_classroom.py \
-              -- --phase smoke $extra
-          }
-
-          BLENDER_BIN="/tmp/blender/blender"
-          EXTRA_FLAGS=""
-
-          set +e
-          run_smoke "$BLENDER_BIN" ""
-          RC=$?
-          if [ $RC -ne 0 ]; then
-            echo "Smoke-тест с denoise упал (код $RC), пробуем --no-denoise..."
-            run_smoke "$BLENDER_BIN" "--no-denoise"
-            RC=$?
-            if [ $RC -eq 0 ]; then
-              EXTRA_FLAGS="--no-denoise"
-            fi
-          fi
-
-          # Автооткат на Blender 4.5.0, если проблема в самой сборке 4.5.17
-          if [ $RC -ne 0 ]; then
-            echo "Blender 4.5.17 упал на smoke-тесте (код $RC), скачиваем Blender 4.5.0..."
-            curl -fSL "https://download.blender.org/release/Blender4.5/blender-4.5.0-linux-x64.tar.xz" -o /tmp/blender450.tar.xz
-            mkdir -p /tmp/blender450
-            tar -xf /tmp/blender450.tar.xz -C /tmp/blender450 --strip-components=1
-            BLENDER_BIN="/tmp/blender450/blender"
-            "$BLENDER_BIN" --version
-            EXTRA_FLAGS=""
-            run_smoke "$BLENDER_BIN" ""
-            RC=$?
-            if [ $RC -ne 0 ]; then
-              run_smoke "$BLENDER_BIN" "--no-denoise"
-              RC=$?
-              if [ $RC -eq 0 ]; then
-                EXTRA_FLAGS="--no-denoise"
-              fi
-            fi
-          fi
-          set -e
-
-          if [ $RC -ne 0 ]; then
-            echo "Smoke-тест не прошёл ни в одной конфигурации (код $RC)"
-            exit $RC
-          fi
-
-          echo "Smoke-тест пройден! Запускаем полное запекание ($BLENDER_BIN $EXTRA_FLAGS)..."
-          "$BLENDER_BIN" --background /tmp/prepared.blend \
+          echo "=== Этап 2: Запекание Cycles в чистой сцене через Blender 4.2 LTS ==="
+          /tmp/blender42/blender --factory-startup --background \
             --python-exit-code 1 \
             --python bake/bake_classroom.py \
-            -- --phase bake \
+            -- --phase bake42 \
+               --source-glb /tmp/source.glb \
+               --lights-json /tmp/lights.json \
                --output practice_of_educational_environment/model.glb \
-               --samples "${{ inputs.samples }}" $EXTRA_FLAGS
+               --samples "${{ inputs.samples }}"
 
           test -s practice_of_educational_environment/model.glb || { echo "Новый model.glb не создан"; exit 1; }
           ls -lh practice_of_educational_environment/model.glb

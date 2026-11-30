@@ -1,19 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Двухфазное запекание света Cycles (Combined Lightmap + AgX) из classroom_2.0.blend
-в оптимизированный model.glb (KHR_materials_unlit + Draco) для GitHub Pages.
-
-Фаза 1 (подготовка, триангуляция, чистка атрибутов, UV-развёртка -> /tmp/prepared.blend):
-    blender --background bake/classroom_2.0.blend --python-exit-code 1 \
-      --python bake/bake_classroom.py -- --phase prepare --prepared /tmp/prepared.blend
-
-Фаза 2 (запекание из чистого .blend и экспорт model.glb):
-    blender --background /tmp/prepared.blend --python-exit-code 1 \
-      --python bake/bake_classroom.py -- --phase bake --output practice_of_educational_environment/model.glb --samples 24
-
-Быстрая 2-секундная проверка совместимости Cycles на раннере:
-    blender --background /tmp/prepared.blend --python-exit-code 1 \
-      --python bake/bake_classroom.py -- --phase smoke
+Двухэтапное запекание света Cycles без багов Blender 4.5:
+  1. --phase extract (в Blender 4.5): выгружает чистую геометрию/материалы из
+     classroom_2.0.blend в /tmp/source.glb и все источники света/World/AgX в /tmp/lights.json.
+  2. --phase bake42 (в Blender 4.2 LTS --factory-startup): импортирует /tmp/source.glb
+     в абсолютно чистую сцену, воссоздаёт 15 Area-ламп + Sun + AgX, запекает 4 атласа
+     Cycles (Combined + OpenImageDenoise) и экспортирует model.glb (unlit + Draco).
 """
 
 import os
@@ -24,7 +16,7 @@ import time
 import tempfile
 import bpy
 import bmesh
-from mathutils import Matrix
+from mathutils import Matrix, Euler
 
 DEFAULT_SAMPLES = 24
 JPEG_QUALITY = 86
@@ -38,15 +30,14 @@ ATLAS_CONFIG = {
 }
 
 EXCLUDE_FROM_EXPORT = {"Plane.013", "PATH"}
-BAD_ATTR_NAMES = {"instance_index", "instance_random"}
-META_KEY = "bake_classroom_meta_json"
 
 
 def parse_cli_args():
     blend_dir = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.getcwd()
     cfg = {
-        "phase": "all",
-        "prepared": "/tmp/prepared_classroom.blend",
+        "phase": "extract",
+        "source_glb": "/tmp/source.glb",
+        "lights_json": "/tmp/lights.json",
         "output": os.path.join(blend_dir, "model.glb"),
         "samples": DEFAULT_SAMPLES,
         "denoise": True,
@@ -60,8 +51,11 @@ def parse_cli_args():
             if a == "--phase" and i + 1 < len(args):
                 cfg["phase"] = args[i + 1]
                 i += 2
-            elif a == "--prepared" and i + 1 < len(args):
-                cfg["prepared"] = os.path.abspath(args[i + 1])
+            elif a == "--source-glb" and i + 1 < len(args):
+                cfg["source_glb"] = os.path.abspath(args[i + 1])
+                i += 2
+            elif a == "--lights-json" and i + 1 < len(args):
+                cfg["lights_json"] = os.path.abspath(args[i + 1])
                 i += 2
             elif a == "--output" and i + 1 < len(args):
                 cfg["output"] = os.path.abspath(args[i + 1])
@@ -71,8 +65,6 @@ def parse_cli_args():
                 i += 2
             elif a == "--no-denoise":
                 cfg["denoise"] = False
-                i += 1
-            elif a == "--cpu":
                 i += 1
             elif not a.startswith("--"):
                 cfg["output"] = os.path.abspath(a)
@@ -87,37 +79,9 @@ def log(msg):
     print(f"[BAKE] {msg}", flush=True)
 
 
-def configure_cycles(scene, samples, use_denoise=True):
-    scene.render.engine = 'CYCLES'
-    scene.cycles.device = 'CPU'
-    try:
-        prefs = bpy.context.preferences.addons['cycles'].preferences
-        prefs.compute_device_type = 'NONE'
-    except Exception:
-        pass
-
-    scene.render.use_persistent_data = False
-    scene.cycles.samples = samples
-    scene.cycles.max_bounces = 4
-    scene.cycles.diffuse_bounces = 2
-    scene.cycles.glossy_bounces = 1
-    scene.cycles.transmission_bounces = 2
-    scene.cycles.transparent_max_bounces = 3
-    if hasattr(scene.cycles, "use_adaptive_sampling"):
-        scene.cycles.use_adaptive_sampling = True
-        scene.cycles.adaptive_threshold = 0.03
-    if hasattr(scene.cycles, "use_denoising"):
-        scene.cycles.use_denoising = use_denoise
-    if use_denoise and hasattr(scene.cycles, "denoiser"):
-        try:
-            scene.cycles.denoiser = 'OPENIMAGEDENOISE'
-        except Exception:
-            pass
-    if use_denoise and hasattr(scene.cycles, "denoising_input_passes"):
-        try:
-            scene.cycles.denoising_input_passes = 'RGB_ALBEDO_NORMAL'
-        except Exception:
-            pass
+def ensure_object_mode():
+    if bpy.context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
 
 
 def unhide_layer_collections(layer_col):
@@ -127,6 +91,25 @@ def unhide_layer_collections(layer_col):
         layer_col.collection.hide_viewport = False
     for child in layer_col.children:
         unhide_layer_collections(child)
+
+
+def unhide_for_ops(obj):
+    obj.hide_viewport = False
+    obj.hide_select = False
+    try:
+        obj.hide_set(False)
+    except Exception:
+        pass
+
+
+def select_only(objs):
+    ensure_object_mode()
+    bpy.ops.object.select_all(action='DESELECT')
+    for obj in objs:
+        unhide_for_ops(obj)
+        obj.select_set(True)
+    if objs:
+        bpy.context.view_layer.objects.active = objs[0]
 
 
 def is_render_visible(obj):
@@ -175,45 +158,265 @@ def classify_object(obj):
     return "details"
 
 
-def ensure_object_mode():
-    if bpy.context.mode != 'OBJECT':
-        bpy.ops.object.mode_set(mode='OBJECT')
+# =============================================================================
+# ФАЗА 1 (Blender 4.5): ЭКСПОРТ ЧИСТОГО /tmp/source.glb + /tmp/lights.json
+# =============================================================================
+
+def run_extract(source_glb, lights_json):
+    t0 = time.time()
+    scene = bpy.context.scene
+    unhide_layer_collections(bpy.context.view_layer.layer_collection)
+    bpy.context.view_layer.update()
+
+    # 1. Считываем источники света, World и Color Management из оригинального .blend
+    lights_data = []
+    for obj in bpy.context.view_layer.objects:
+        if obj.type != 'LIGHT' or not is_render_visible(obj):
+            continue
+        ld = obj.data
+        exposure_mult = 2.0 ** getattr(ld, "exposure", 0.0)
+        entry = {
+            "name": obj.name,
+            "type": ld.type,
+            "energy": float(ld.energy) * float(exposure_mult),
+            "color": [float(ld.color[0]), float(ld.color[1]), float(ld.color[2])],
+            "location": [float(v) for v in obj.matrix_world.to_translation()],
+            "rotation_euler": [float(v) for v in obj.matrix_world.to_euler('XYZ')],
+            "scale": [float(v) for v in obj.matrix_world.to_scale()],
+        }
+        if ld.type == 'AREA':
+            entry["shape"] = ld.shape
+            entry["size"] = float(ld.size)
+            entry["size_y"] = float(getattr(ld, "size_y", ld.size))
+            entry["spread"] = float(getattr(ld, "spread", math.pi))
+        elif ld.type == 'SUN':
+            entry["angle"] = float(getattr(ld, "angle", 0.00918))
+        elif ld.type in ('POINT', 'SPOT'):
+            entry["shadow_soft_size"] = float(getattr(ld, "shadow_soft_size", 0.1))
+        lights_data.append(entry)
+
+    world_info = {"color": [0.05, 0.05, 0.05], "strength": 0.0}
+    if scene.world and scene.world.use_nodes and scene.world.node_tree:
+        for node in scene.world.node_tree.nodes:
+            if node.type == 'BACKGROUND':
+                col = node.inputs["Color"].default_value
+                world_info["color"] = [float(col[0]), float(col[1]), float(col[2])]
+                world_info["strength"] = float(node.inputs["Strength"].default_value)
+                break
+
+    meta = {
+        "lights": lights_data,
+        "world": world_info,
+        "view_settings": {
+            "view_transform": scene.view_settings.view_transform,
+            "look": scene.view_settings.look,
+            "exposure": float(scene.view_settings.exposure),
+            "gamma": float(scene.view_settings.gamma),
+        },
+    }
+
+    os.makedirs(os.path.dirname(os.path.abspath(lights_json)), exist_ok=True)
+    with open(lights_json, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    log(f"Сохранено источников света: {len(lights_data)}, World strength={world_info['strength']:.2f}, "
+        f"Color={meta['view_settings']['view_transform']} -> {lights_json}")
+
+    # 2. Экспортируем чистый промежуточный GLB всех рендеримых мешей (без Plane.013 и PATH)
+    export_meshes = [
+        obj for obj in bpy.context.view_layer.objects
+        if obj.type == 'MESH' and obj.name not in EXCLUDE_FROM_EXPORT and is_render_visible(obj)
+    ]
+    select_only(export_meshes)
+
+    os.makedirs(os.path.dirname(os.path.abspath(source_glb)), exist_ok=True)
+    kwargs = {
+        "filepath": source_glb,
+        "export_format": "GLB",
+        "use_selection": True,
+        "export_apply": True,
+        "export_materials": "EXPORT",
+        "export_texcoords": True,
+        "export_normals": True,
+        "export_image_format": "AUTO",
+        "export_draco_mesh_compression_enable": False,
+    }
+    valid_props = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())
+    bpy.ops.export_scene.gltf(**{k: v for k, v in kwargs.items() if k in valid_props})
+
+    mb = os.path.getsize(source_glb) / (1024 * 1024)
+    log(f"Фаза extract завершена за {time.time() - t0:.1f} сек: {len(export_meshes)} мешей -> {source_glb} ({mb:.2f} МБ)")
 
 
-def unhide_for_ops(obj):
-    obj.hide_viewport = False
-    obj.hide_select = False
+# =============================================================================
+# ФАЗА 2 (Blender 4.2 LTS): ЧИСТЫЙ ИМПОРТ GLB + ЗАПЕКАНИЕ CYCLES + ЭКСПОРТ
+# =============================================================================
+
+def configure_cycles(scene, samples, use_denoise=True):
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
     try:
-        obj.hide_set(False)
+        prefs = bpy.context.preferences.addons['cycles'].preferences
+        prefs.compute_device_type = 'NONE'
     except Exception:
         pass
 
+    scene.render.use_persistent_data = False
+    scene.cycles.samples = samples
+    scene.cycles.max_bounces = 4
+    scene.cycles.diffuse_bounces = 2
+    scene.cycles.glossy_bounces = 1
+    scene.cycles.transmission_bounces = 2
+    scene.cycles.transparent_max_bounces = 3
+    if hasattr(scene.cycles, "use_adaptive_sampling"):
+        scene.cycles.use_adaptive_sampling = True
+        scene.cycles.adaptive_threshold = 0.03
+    if hasattr(scene.cycles, "use_denoising"):
+        scene.cycles.use_denoising = use_denoise
+    if use_denoise and hasattr(scene.cycles, "denoiser"):
+        try:
+            scene.cycles.denoiser = 'OPENIMAGEDENOISE'
+        except Exception:
+            pass
+    if use_denoise and hasattr(scene.cycles, "denoising_input_passes"):
+        try:
+            scene.cycles.denoising_input_passes = 'RGB_ALBEDO_NORMAL'
+        except Exception:
+            pass
 
-def select_only(objs):
+
+def run_factory_cube_check(use_denoise=True):
+    """1-секундная проверка, что Cycles вообще работает на этом раннере на дефолтном кубе."""
+    scene = bpy.context.scene
+    configure_cycles(scene, samples=2, use_denoise=use_denoise)
+    cube = bpy.data.objects.get("Cube")
+    if cube is None:
+        return
+    img = bpy.data.images.new("_cube_check", width=32, height=32, alpha=False)
+    mat = cube.data.materials[0] if cube.data.materials else bpy.data.materials.new("_cube_mat")
+    mat.use_nodes = True
+    if not cube.data.materials:
+        cube.data.materials.append(mat)
+    node = mat.node_tree.nodes.new("ShaderNodeTexImage")
+    node.image = img
+    node.select = True
+    mat.node_tree.nodes.active = node
+    select_only([cube])
+    bpy.ops.object.bake(type='COMBINED')
+    bpy.data.images.remove(img)
+    log("Проверка Cycles на дефолтном кубе: OK!")
+
+
+def clear_scene():
     ensure_object_mode()
-    bpy.ops.object.select_all(action='DESELECT')
-    for obj in objs:
-        unhide_for_ops(obj)
-        obj.select_set(True)
-    if objs:
-        bpy.context.view_layer.objects.active = objs[0]
+    bpy.ops.object.select_all(action='SELECT')
+    bpy.ops.object.delete(use_global=False)
+    for col in (bpy.data.meshes, bpy.data.materials, bpy.data.lights, bpy.data.cameras, bpy.data.images):
+        for item in list(col):
+            if item.users == 0:
+                col.remove(item)
 
 
-def ensure_default_material(obj):
-    if not obj.data.materials:
-        mat = bpy.data.materials.get("_DefaultBakeMat")
-        if mat is None:
-            mat = bpy.data.materials.new("_DefaultBakeMat")
+def recreate_lights_and_world(scene, lights_json):
+    with open(lights_json, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    # Color Management (AgX)
+    vs = meta.get("view_settings", {})
+    try:
+        scene.view_settings.view_transform = vs.get("view_transform", "AgX")
+    except Exception:
+        scene.view_settings.view_transform = "Filmic"
+    try:
+        scene.view_settings.look = vs.get("look", "None")
+    except Exception:
+        pass
+    scene.view_settings.exposure = float(vs.get("exposure", 0.0))
+    scene.view_settings.gamma = float(vs.get("gamma", 1.0))
+
+    # World
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    scene.world.use_nodes = True
+    nt = scene.world.node_tree
+    nt.nodes.clear()
+    bg = nt.nodes.new("ShaderNodeBackground")
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    w = meta.get("world", {})
+    col = w.get("color", [0.05, 0.05, 0.05])
+    bg.inputs["Color"].default_value = (col[0], col[1], col[2], 1.0)
+    bg.inputs["Strength"].default_value = float(w.get("strength", 0.0))
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+
+    # Lights
+    created = 0
+    for item in meta.get("lights", []):
+        ld = bpy.data.lights.new(name=item["name"], type=item["type"])
+        ld.energy = float(item["energy"])
+        ld.color = tuple(item["color"])
+        if item["type"] == 'AREA':
+            ld.shape = item.get("shape", "SQUARE")
+            ld.size = float(item.get("size", 1.0))
+            if hasattr(ld, "size_y"):
+                ld.size_y = float(item.get("size_y", ld.size))
+            if hasattr(ld, "spread"):
+                ld.spread = float(item.get("spread", math.pi))
+        elif item["type"] == 'SUN':
+            ld.angle = float(item.get("angle", 0.00918))
+        elif item["type"] in ('POINT', 'SPOT'):
+            ld.shadow_soft_size = float(item.get("shadow_soft_size", 0.1))
+
+        lobj = bpy.data.objects.new(name=item["name"], object_data=ld)
+        scene.collection.objects.link(lobj)
+        lobj.location = tuple(item["location"])
+        lobj.rotation_euler = Euler(tuple(item["rotation_euler"]), 'XYZ')
+        lobj.scale = tuple(item["scale"])
+        created += 1
+
+    log(f"Воссоздано источников света: {created}, Color Management={scene.view_settings.view_transform}")
+
+
+def normalize_imported_meshes():
+    """Убирает иерархию родителей, применяет scale (с переворотом нормалей при det<0) и проверяет материалы."""
+    meshes = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH' and obj.data and len(obj.data.polygons) > 0]
+    bpy.context.view_layer.update()
+
+    for obj in meshes:
+        world_mat = obj.matrix_world.copy()
+        obj.parent = None
+        if obj.data.users > 1:
+            obj.data = obj.data.copy()
+
+        loc, rot, scale = world_mat.decompose()
+        if (abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
+                and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)):
+            scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            bmesh.ops.transform(bm, matrix=scale_mat, verts=bm.verts)
+            if scale.x * scale.y * scale.z < 0.0:
+                for face in bm.faces:
+                    face.normal_flip()
+            bm.to_mesh(obj.data)
+            bm.free()
+            obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
+        else:
+            obj.matrix_world = world_mat
+
+        obj.data.validate(verbose=False)
+        obj.data.update()
+
+        if not obj.data.materials:
+            mat = bpy.data.materials.get("_DefaultBakeMat") or bpy.data.materials.new("_DefaultBakeMat")
             mat.use_nodes = True
-        obj.data.materials.append(mat)
-    else:
-        for i, mat in enumerate(obj.data.materials):
-            if mat is None:
-                fallback = bpy.data.materials.get("_DefaultBakeMat")
-                if fallback is None:
-                    fallback = bpy.data.materials.new("_DefaultBakeMat")
-                    fallback.use_nodes = True
-                obj.data.materials[i] = fallback
+            obj.data.materials.append(mat)
+
+    # Удаляем пустые узлы-контейнеры, оставшиеся после импорта glTF
+    for obj in list(bpy.context.scene.objects):
+        if obj.type == 'EMPTY':
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    bpy.context.view_layer.update()
+    return meshes
 
 
 def material_uses_uv_texture(mat):
@@ -225,23 +428,11 @@ def material_uses_uv_texture(mat):
     return False
 
 
-def object_needs_original_uv(obj):
-    for slot in obj.material_slots:
-        if material_uses_uv_texture(slot.material):
-            return True
-    return False
-
-
 def pin_material_original_uv(mat, uv_name):
-    """Явно привязывает исходную UVMap к текстурным узлам материала, чтобы Cycles не путал её с BakeUV."""
     if not mat or not mat.use_nodes or not mat.node_tree:
         return
     nt = mat.node_tree
-    uv_node = None
-    for n in nt.nodes:
-        if n.name == "__ORIG_UV_PIN__":
-            uv_node = n
-            break
+    uv_node = nt.nodes.get("__ORIG_UV_PIN__")
 
     def get_uv_node():
         nonlocal uv_node
@@ -260,148 +451,30 @@ def pin_material_original_uv(mat, uv_name):
         elif node.type == 'TEX_COORD':
             uv_out = node.outputs.get("UV")
             if uv_out is not None and uv_out.is_linked:
-                links = list(uv_out.links)
-                for lnk in links:
+                for lnk in list(uv_out.links):
                     to_sock = lnk.to_socket
                     nt.links.remove(lnk)
                     nt.links.new(get_uv_node().outputs["UV"], to_sock)
 
 
-def sanitize_and_triangulate_mesh(obj, scale_mat=None, flip_normals=False):
-    """
-    Чистит битые атрибуты, применяет масштаб, триангулирует N-угольники через bmesh
-    и сбрасывает legacy custom split normals.
-    """
-    mesh = obj.data
-
-    # 1. Удаляем остаточные атрибуты Geometry Nodes
-    for attr_name in list(BAD_ATTR_NAMES):
-        attr = mesh.attributes.get(attr_name)
-        if attr is not None:
-            try:
-                mesh.attributes.remove(attr)
-            except Exception:
-                pass
-
-    # 2. Сбрасываем legacy CD_CUSTOMLOOPNORMAL
-    if hasattr(mesh, "has_custom_normals") and mesh.has_custom_normals:
-        select_only([obj])
-        try:
-            bpy.ops.mesh.customdata_custom_splitnormals_clear()
-        except Exception:
-            pass
-
-    # 3. Применяем масштаб, переворачиваем нормали (если det < 0) и триангулируем N-гоны через BMesh
-    bm = bmesh.new()
-    bm.from_mesh(mesh)
-    if scale_mat is not None:
-        bmesh.ops.transform(bm, matrix=scale_mat, verts=bm.verts)
-    if flip_normals:
-        for face in bm.faces:
-            face.normal_flip()
-    ngons = [f for f in bm.faces if len(f.verts) > 4]
-    if ngons:
-        bmesh.ops.triangulate(bm, faces=ngons, quad_method='BEAUTY', ngon_method='BEAUTY')
-    bm.to_mesh(mesh)
-    bm.free()
-
-    mesh.validate(verbose=False, clean_customdata=True)
-    mesh.update()
-
-
-def prepare_meshes(raw_objs):
-    log(f"Подготовка, триангуляция и очистка {len(raw_objs)} мешей...")
-    bpy.context.view_layer.update()
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-
-    mod_snapshots = {}
-    for obj in raw_objs:
-        if obj.modifiers:
-            eval_obj = obj.evaluated_get(depsgraph)
-            eval_mesh = bpy.data.meshes.new_from_object(
-                eval_obj,
-                preserve_all_data_layers=False,
-                depsgraph=depsgraph,
-            )
-            if eval_mesh is not None and len(eval_mesh.polygons) > 0:
-                slot_mats = [slot.material for slot in eval_obj.material_slots]
-                if slot_mats and len(eval_mesh.materials) == len(slot_mats):
-                    for idx, m in enumerate(slot_mats):
-                        if m is not None and eval_mesh.materials[idx] is None:
-                            eval_mesh.materials[idx] = m
-                mod_snapshots[obj.name] = (eval_mesh, obj.matrix_world.copy())
-            elif eval_mesh is not None:
-                bpy.data.meshes.remove(eval_mesh)
-
-    ready = []
-    for obj in raw_objs:
-        unhide_for_ops(obj)
-        obj.lock_location = (False, False, False)
-        obj.lock_rotation = (False, False, False)
-        obj.lock_scale = (False, False, False)
-
-        world_mat = obj.matrix_world.copy()
-        if obj.name in mod_snapshots:
-            new_mesh, world_mat = mod_snapshots[obj.name]
-            obj.modifiers.clear()
-            obj.parent = None
-            obj.data = new_mesh
-        else:
-            if obj.data.users > 1:
-                obj.data = obj.data.copy()
-            if obj.parent is not None:
-                obj.parent = None
-
-        if not obj.data or len(obj.data.polygons) == 0:
-            continue
-
-        loc, rot, scale = world_mat.decompose()
-        scale_mat = None
-        flip_normals = False
-        if (abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
-                and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)):
-            scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
-            flip_normals = (scale.x * scale.y * scale.z) < 0.0
-            obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
-        else:
-            obj.matrix_world = world_mat
-
-        sanitize_and_triangulate_mesh(obj, scale_mat=scale_mat, flip_normals=flip_normals)
-        ensure_default_material(obj)
-        ready.append(obj)
-
-    bpy.context.view_layer.update()
-    log(f"Готово чистых мешей: {len(ready)}")
-    return ready
-
-
 def create_bake_uvs(objs, island_margin):
     for obj in objs:
         uvs = obj.data.uv_layers
-        needs_orig = object_needs_original_uv(obj)
+        needs_orig = any(material_uses_uv_texture(s.material) for s in obj.material_slots)
 
         orig_render_uv = None
         if needs_orig and len(uvs) > 0:
-            for uv in uvs:
-                if uv.active_render:
-                    orig_render_uv = uv
-                    break
-            if orig_render_uv is None:
-                orig_render_uv = uvs[0]
+            orig_render_uv = next((u for u in uvs if u.active_render), uvs[0])
             orig_render_uv.active_render = True
             for slot in obj.material_slots:
                 if material_uses_uv_texture(slot.material):
                     pin_material_original_uv(slot.material, orig_render_uv.name)
         else:
-            # Для однотонных объектов без текстур (включая Base.003) удаляем лишнюю UVMap,
-            # оставляя ровно одну чистую карту BakeUV
             for uv in list(uvs):
                 if uv.name != "BakeUV":
                     uvs.remove(uv)
 
-        bake_uv = uvs.get("BakeUV")
-        if bake_uv is None:
-            bake_uv = uvs.new(name="BakeUV")
+        bake_uv = uvs.get("BakeUV") or uvs.new(name="BakeUV")
         uvs.active = bake_uv
         if orig_render_uv is not None:
             orig_render_uv.active_render = True
@@ -423,67 +496,6 @@ def create_bake_uvs(objs, island_margin):
     for obj in objs:
         obj.data.update()
     bpy.context.view_layer.update()
-
-
-def run_prepare(prepared_path):
-    t0 = time.time()
-    scene = bpy.context.scene
-    unhide_layer_collections(bpy.context.view_layer.layer_collection)
-    bpy.context.view_layer.update()
-
-    # Убираем внешний фон Plane.013 (nebo) и PATH из рендера и теней
-    for excl_name in EXCLUDE_FROM_EXPORT:
-        excl_obj = bpy.data.objects.get(excl_name)
-        if excl_obj is not None:
-            excl_obj.hide_render = True
-            if hasattr(excl_obj, "visible_shadow"):
-                excl_obj.visible_shadow = False
-
-    raw_meshes = [
-        obj for obj in bpy.context.view_layer.objects
-        if obj.type == 'MESH' and obj.name not in EXCLUDE_FROM_EXPORT and is_render_visible(obj)
-    ]
-    if not raw_meshes:
-        raise RuntimeError("В сцене не найдено видимых для рендера мешей.")
-
-    mesh_objs = prepare_meshes(raw_meshes)
-
-    lamp_names = []
-    blend_names = []
-    groups = {"room": [], "furniture": [], "posters": [], "details": []}
-
-    for obj in mesh_objs:
-        if is_lamp_object(obj):
-            lamp_names.append(obj.name)
-            for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_transmission"):
-                if hasattr(obj, flag):
-                    setattr(obj, flag, False)
-        elif is_blend_object(obj):
-            blend_names.append(obj.name)
-        else:
-            groups[classify_object(obj)].append(obj.name)
-
-    log(
-        "Распределение объектов: "
-        + ", ".join(f"{k}={len(v)}" for k, v in groups.items())
-        + f", lamps={len(lamp_names)}, blend={len(blend_names)}"
-    )
-
-    for group_name, obj_names in groups.items():
-        if not obj_names:
-            continue
-        objs = [bpy.data.objects[n] for n in obj_names]
-        log(f"UV-развёртка группы '{group_name}' ({len(objs)} объектов)...")
-        create_bake_uvs(objs, ATLAS_CONFIG[group_name]["island_margin"])
-
-    # Сохраняем метаданные групп в сцене, чтобы Фаза 2 открыла полностью чистый .blend с диска
-    meta = {"groups": groups, "lamps": lamp_names, "blend": blend_names}
-    scene[META_KEY] = json.dumps(meta, ensure_ascii=False)
-
-    os.makedirs(os.path.dirname(os.path.abspath(prepared_path)), exist_ok=True)
-    bpy.ops.wm.save_as_mainfile(filepath=prepared_path, compress=False)
-    log(f"Фаза prepare завершена за {time.time() - t0:.1f} сек -> {prepared_path}")
-    return meta
 
 
 def make_unlit_material(mat_name, image=None, color=(1.0, 1.0, 1.0, 1.0)):
@@ -517,10 +529,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
     res = cfg["res"]
     log(f"--- Группа '{group_name}': {len(objs)} объектов, атлас {res}x{res} ---")
 
-    for obj in objs:
-        uvs = obj.data.uv_layers
-        if "BakeUV" in uvs:
-            uvs.active = uvs["BakeUV"]
+    create_bake_uvs(objs, cfg["island_margin"])
 
     float_img = bpy.data.images.new(
         name=f"_raw_bake_{group_name}",
@@ -530,12 +539,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         float_buffer=True,
     )
 
-    unique_mats = set()
-    for obj in objs:
-        for slot in obj.material_slots:
-            if slot.material:
-                unique_mats.add(slot.material)
-
+    unique_mats = {slot.material for obj in objs for slot in obj.material_slots if slot.material}
     temp_nodes = []
     for mat in unique_mats:
         if not mat.use_nodes:
@@ -592,21 +596,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
     return make_unlit_material(f"Mat_Baked_{group_name}", image=baked_img)
 
 
-def run_smoke_test(use_denoise=True):
-    """Быстрая 2-секундная проверка запекания Base.003 (1 сэмпл, 64x64)."""
-    scene = bpy.context.scene
-    configure_cycles(scene, samples=1, use_denoise=use_denoise)
-    obj = bpy.data.objects.get("Base.003")
-    if obj is None:
-        raise RuntimeError("Объект Base.003 не найден для smoke-теста")
-
-    log(f"Smoke-тест Cycles на Base.003 (1 сэмпл, 64x64, denoise={use_denoise})...")
-    with tempfile.TemporaryDirectory(prefix="smoke_") as tmp:
-        bake_atlas_group(scene, "smoke", [obj], {"res": 64, "margin": 2}, tmp)
-    log("Smoke-тест ПРОЙДЕН!")
-
-
-def export_glb(objs, filepath):
+def export_final_glb(objs, filepath):
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     bpy.context.view_layer.update()
     select_only(objs)
@@ -627,43 +617,62 @@ def export_glb(objs, filepath):
         "export_draco_normal_quantization": 10,
         "export_draco_texcoord_quantization": 12,
     }
-
     valid_props = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())
-    filtered = {k: v for k, v in kwargs.items() if k in valid_props}
-    bpy.ops.export_scene.gltf(**filtered)
+    bpy.ops.export_scene.gltf(**{k: v for k, v in kwargs.items() if k in valid_props})
 
 
-def run_bake(out_glb, samples, use_denoise=True):
+def run_bake42(source_glb, lights_json, out_glb, samples, use_denoise=True):
     t_total = time.time()
     scene = bpy.context.scene
-    if META_KEY not in scene:
-        raise RuntimeError("В .blend отсутствуют метаданные подготовленной сцены (сначала запустите --phase prepare).")
 
-    meta = json.loads(scene[META_KEY])
+    # 1. Мгновенная проверка, что Cycles работает на этом раннере
+    run_factory_cube_check(use_denoise=use_denoise)
+
+    # 2. Чистая сцена + импорт промежуточного source.glb + воссоздание света из .blend
+    clear_scene()
+    log(f"Импорт чистой геометрии из {source_glb}...")
+    bpy.ops.import_scene.gltf(filepath=source_glb)
+
+    mesh_objs = normalize_imported_meshes()
+    recreate_lights_and_world(scene, lights_json)
     configure_cycles(scene, samples=samples, use_denoise=use_denoise)
-    log(f"Запуск запекания: samples={samples}, denoise={use_denoise}, "
-        f"Color Management={scene.view_settings.view_transform}, Exposure={scene.view_settings.exposure:.2f}")
+
+    lamp_objs = []
+    blend_objs = []
+    groups = {"room": [], "furniture": [], "posters": [], "details": []}
+
+    for obj in mesh_objs:
+        if is_lamp_object(obj):
+            lamp_objs.append(obj)
+            # 15 Area-ламп уже светят из-под потолка; убираем лишнюю эмиссию меша lamps на время запекания
+            for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_transmission"):
+                if hasattr(obj, flag):
+                    setattr(obj, flag, False)
+        elif is_blend_object(obj):
+            blend_objs.append(obj)
+        else:
+            groups[classify_object(obj)].append(obj)
+
+    log(
+        "Распределение объектов: "
+        + ", ".join(f"{k}={len(v)}" for k, v in groups.items())
+        + f", lamps={len(lamp_objs)}, blend={len(blend_objs)}"
+    )
 
     baked_mats = {}
-    with tempfile.TemporaryDirectory(prefix="classroom_bake_") as temp_dir:
-        for group_name, obj_names in meta["groups"].items():
-            if not obj_names:
-                continue
-            objs = [bpy.data.objects[n] for n in obj_names if n in bpy.data.objects]
+    with tempfile.TemporaryDirectory(prefix="classroom_bake42_") as temp_dir:
+        for group_name, objs in groups.items():
             if not objs:
                 continue
             baked_mats[group_name] = bake_atlas_group(
                 scene, group_name, objs, ATLAS_CONFIG[group_name], temp_dir
             )
 
-        for group_name, obj_names in meta["groups"].items():
+        for group_name, objs in groups.items():
             mat = baked_mats.get(group_name)
             if not mat:
                 continue
-            for n in obj_names:
-                obj = bpy.data.objects.get(n)
-                if obj is None:
-                    continue
+            for obj in objs:
                 uvs = obj.data.uv_layers
                 for uv in list(uvs):
                     if uv.name != "BakeUV":
@@ -674,7 +683,6 @@ def run_bake(out_glb, samples, use_denoise=True):
                 obj.data.materials.clear()
                 obj.data.materials.append(mat)
 
-        lamp_objs = [bpy.data.objects[n] for n in meta["lamps"] if n in bpy.data.objects]
         if lamp_objs:
             lamp_mat = make_unlit_material("Mat_Baked_LAMP", color=(1.0, 1.0, 1.0, 1.0))
             for obj in lamp_objs:
@@ -684,18 +692,14 @@ def run_bake(out_glb, samples, use_denoise=True):
                 obj.data.materials.clear()
                 obj.data.materials.append(lamp_mat)
 
-        blend_objs = [bpy.data.objects[n] for n in meta["blend"] if n in bpy.data.objects]
-
         export_objs = []
-        for obj_names in meta["groups"].values():
-            for n in obj_names:
-                if n in bpy.data.objects:
-                    export_objs.append(bpy.data.objects[n])
+        for objs in groups.values():
+            export_objs.extend(objs)
         export_objs.extend(lamp_objs)
         export_objs.extend(blend_objs)
 
         log(f"Экспорт {len(export_objs)} объектов в {out_glb} (Draco={ENABLE_DRACO})...")
-        export_glb(export_objs, out_glb)
+        export_final_glb(export_objs, out_glb)
 
     size_mb = os.path.getsize(out_glb) / (1024 * 1024)
     log(f"ВСЁ ГОТОВО за {time.time() - t_total:.1f} сек! Файл: {out_glb} ({size_mb:.2f} МБ)")
@@ -703,18 +707,18 @@ def run_bake(out_glb, samples, use_denoise=True):
 
 def main():
     cfg = parse_cli_args()
-    phase = cfg["phase"]
-
-    if phase == "prepare":
-        run_prepare(cfg["prepared"])
-    elif phase == "smoke":
-        run_smoke_test(use_denoise=cfg["denoise"])
-    elif phase == "bake":
-        run_bake(cfg["output"], cfg["samples"], use_denoise=cfg["denoise"])
+    if cfg["phase"] == "extract":
+        run_extract(cfg["source_glb"], cfg["lights_json"])
+    elif cfg["phase"] == "bake42":
+        run_bake42(
+            cfg["source_glb"],
+            cfg["lights_json"],
+            cfg["output"],
+            cfg["samples"],
+            use_denoise=cfg["denoise"],
+        )
     else:
-        run_prepare(cfg["prepared"])
-        bpy.ops.wm.open_mainfile(filepath=cfg["prepared"])
-        run_bake(cfg["output"], cfg["samples"], use_denoise=cfg["denoise"])
+        raise ValueError(f"Неизвестная фаза: {cfg['phase']}")
 
 
 if __name__ == "__main__":
