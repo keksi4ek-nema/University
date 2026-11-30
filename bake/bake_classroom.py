@@ -2,7 +2,8 @@
 """
 Двухэтапное запекание света Cycles (Blender 4.5 extract -> Blender 4.2 LTS bake)
 с гарантированно непересекающейся 2D-упаковкой UV-тайлов (0% overlap между объектами),
-чистым диффузным светом без зеркальных артефактов и откалиброванным тоном потолка.
+исправленными нормалями твёрдых тел (Chairs, Cube.002, Lamp, circle_legs),
+адаптивным island_margin под размер каждого тайла и откалиброванным тоном потолка.
 """
 
 import os
@@ -19,12 +20,12 @@ DEFAULT_SAMPLES = 24
 JPEG_QUALITY = 88
 ENABLE_DRACO = True
 
-# Зазор tile_pad_px=6 (12 px между соседними объектами) > 2 * bake_margin(4 px) -> 0% протекания цвета
+# Зазор tile_pad_px=6 (12 px между соседними объектами) > 2 * bake.margin(3 px) -> 0% протекания цвета
 ATLAS_CONFIG = {
-    "room":      {"res": 2048, "margin": 4, "tile_pad_px": 6},
-    "furniture": {"res": 2048, "margin": 4, "tile_pad_px": 6},
-    "posters":   {"res": 2048, "margin": 4, "tile_pad_px": 6},
-    "details":   {"res": 1024, "margin": 3, "tile_pad_px": 5},
+    "room":      {"res": 2048, "margin": 3, "tile_pad_px": 6},
+    "furniture": {"res": 2048, "margin": 3, "tile_pad_px": 6},
+    "posters":   {"res": 2048, "margin": 3, "tile_pad_px": 6},
+    "details":   {"res": 1024, "margin": 2, "tile_pad_px": 5},
 }
 
 # Приоритет плотности пикселей для ключевых объектов сцены
@@ -36,7 +37,7 @@ HERO_BOOST = {
     "Big_Shkaf": 1.9,
     "Prepod_Table": 2.8,
     "Prepod_Table.001": 1.4,
-    "Cube.024": 1.5,
+    "Cube.024": 1.6,
     "Chairs.001": 1.5,
     "Cube.004": 1.4,
     "sit": 3.0,
@@ -49,6 +50,13 @@ HERO_BOOST = {
     "Plane.012": 2.6,
     "WhiteBoard": 1.8,
     "Board": 1.4,
+}
+
+# Открытые оболочки и внутренняя коробка комнаты, чьи нормали трогать нельзя
+OPEN_OR_INWARD_SHELLS = {
+    "Base", "Base.002", "Base.003", "baza", "peregorodkas", "WhiteBoard",
+    "Plane", "Plane.001", "Plane.002", "Plane.003", "Plane.004", "Plane.005",
+    "Plane.006", "Plane.007", "Plane.008", "Plane.009", "Plane.010", "Plane.011", "Plane.012",
 }
 
 EXCLUDE_FROM_EXPORT = {"Plane.013", "PATH"}
@@ -273,7 +281,7 @@ def configure_cycles(scene, samples, use_denoise=True):
 
     scene.render.use_persistent_data = False
     scene.cycles.samples = samples
-    # 1 мягкий диффузный отскок: свет остаётся как на рендере EEVEE (без засвета потолка) и печётся ~на 45% быстрее
+    # 1 мягкий диффузный отскок: свет совпадает с рендерами и печётся ~на 45% быстрее
     scene.cycles.max_bounces = 3
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
@@ -322,7 +330,7 @@ def recreate_lights_and_world(scene, lights_json):
     scene.view_settings.exposure = float(vs.get("exposure", 0.0))
     scene.view_settings.gamma = float(vs.get("gamma", 1.0))
 
-    # Лёгкий нейтральный фоновый свет, чтобы глубокие тени под партами не уходили в глухой чёрный
+    # Лёгкий нейтральный фоновый свет, чтобы тени под столами были мягкими, а не глухо чёрными
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
     scene.world.use_nodes = True
@@ -339,7 +347,7 @@ def recreate_lights_and_world(scene, lights_json):
         ld = bpy.data.lights.new(name=item["name"], type=item["type"])
         energy = float(item["energy"])
         if item["type"] == 'AREA':
-            # В Blender 4.5 energy=63.66 соответствует 50 W (energy_new=50); снижаем до 50 W для точного баланса
+            # В Blender 4.5 energy=63.66 соответствует 50 W (energy_new=50)
             energy *= 0.78
         ld.energy = energy
         ld.color = tuple(item["color"])
@@ -366,9 +374,17 @@ def recreate_lights_and_world(scene, lights_json):
 
 
 def normalize_imported_meshes():
+    """
+    Применяет масштаб и проверяет знак объёма каждого твёрдого тела:
+    - Chairs* уже имели отрицательный сырой объём + отрицательный scale -> после scale_mat
+      их нормали СРАЗУ смотрят наружу (переворачивать их НЕ нужно!).
+    - Cube.002, Lamp, circle_legs имеют отрицательный объём после scale -> переворачиваем наружу.
+    - Внутренняя оболочка комнаты (Base.003, Base.002, baza, плакаты) остаётся нетронутой.
+    """
     meshes = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH' and obj.data and len(obj.data.polygons) > 0]
     bpy.context.view_layer.update()
 
+    fixed_normals = []
     for obj in meshes:
         world_mat = obj.matrix_world.copy()
         obj.parent = None
@@ -376,20 +392,35 @@ def normalize_imported_meshes():
             obj.data = obj.data.copy()
 
         loc, rot, scale = world_mat.decompose()
-        if (abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
-                and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)):
+        has_scale = (
+            abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
+            and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)
+        )
+
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        changed = False
+
+        if has_scale:
             scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
             bmesh.ops.transform(bm, matrix=scale_mat, verts=bm.verts)
-            if scale.x * scale.y * scale.z < 0.0:
-                for face in bm.faces:
-                    face.normal_flip()
-            bm.to_mesh(obj.data)
-            bm.free()
             obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
+            changed = True
         else:
             obj.matrix_world = world_mat
+
+        # Для твёрдых тел проверяем фактический знак объёма после применения масштаба
+        if obj.name not in OPEN_OR_INWARD_SHELLS:
+            vol = bm.calc_volume(signed=True)
+            if vol < -1e-6:
+                for face in bm.faces:
+                    face.normal_flip()
+                fixed_normals.append(obj.name)
+                changed = True
+
+        if changed:
+            bm.to_mesh(obj.data)
+        bm.free()
 
         obj.data.validate(verbose=False)
         obj.data.update()
@@ -404,14 +435,14 @@ def normalize_imported_meshes():
             bpy.data.objects.remove(obj, do_unlink=True)
 
     bpy.context.view_layer.update()
+    log(f"Нормализовано мешей: {len(meshes)}; исправлены вывернутые нормали: {fixed_normals}")
     return meshes
 
 
 def prepare_materials_for_diffuse_bake(mesh_objs):
     """
-    1. Сбрасывает Metallic=0 на всех материалах перед диффузным запеканием, чтобы
-       METALL (ножки парт), клавиатура и подставка монитора не запеклись чёрными.
-    2. Задаёт потолку (baza, peregorodkas) отдельный средне-тёмно-серый тон, как на рендерах Blender.
+    1. Сбрасывает Metallic=0 перед диффузным запеканием (ножки парт METALL, клавиатура, подставка монитора).
+    2. Откалиброванный тон потолка: baza -> 0.28, peregorodkas -> 0.18 (даёт RGB ~[90,90,88], как на рендере).
     """
     for mat in bpy.data.materials:
         if not mat.use_nodes or not mat.node_tree or mat.name == "LAMP":
@@ -427,10 +458,9 @@ def prepare_materials_for_diffuse_bake(mesh_objs):
                 if rgh_in is not None and not rgh_in.is_linked:
                     rgh_in.default_value = max(float(rgh_in.default_value), 0.65)
 
-    # Индивидуальный тон потолочных плит и решётки (без изменения белых окон/дверей, использующих PLASTIC)
     ceiling_tweaks = {
-        "baza": (0.36, 0.36, 0.36, 1.0),
-        "peregorodkas": (0.24, 0.24, 0.24, 1.0),
+        "baza": (0.28, 0.28, 0.28, 1.0),
+        "peregorodkas": (0.18, 0.18, 0.18, 1.0),
     }
     for obj in mesh_objs:
         if obj.name in ceiling_tweaks and obj.data.materials:
@@ -457,6 +487,7 @@ def material_uses_uv_texture(mat):
 
 
 def pin_material_original_uv(mat, uv_name):
+    """Жёстко привязывает исходную UVMap ко всем текстурам материала (включая UVMap -> Mapping -> Image у FLOOR)."""
     if not mat or not mat.use_nodes or not mat.node_tree:
         return
     nt = mat.node_tree
@@ -472,7 +503,10 @@ def pin_material_original_uv(mat, uv_name):
         return uv_node
 
     for node in list(nt.nodes):
-        if node.type == 'TEX_IMAGE' and node.image is not None:
+        if node.type == 'UVMAP':
+            if not node.uv_map:
+                node.uv_map = uv_name
+        elif node.type == 'TEX_IMAGE' and node.image is not None:
             vec_in = node.inputs.get("Vector")
             if vec_in is not None and not vec_in.is_linked:
                 nt.links.new(get_uv_node().outputs["UV"], vec_in)
@@ -559,10 +593,10 @@ def pack_squares_shelf(weights, res, pad_px):
     return usable
 
 
-def create_disjoint_bake_uvs(objs, res, pad_px):
+def create_disjoint_bake_uvs(objs, res, pad_px, bake_margin_px):
     """
-    1. Каждый объект разворачивается по отдельности (smart_project + pack_islands).
-    2. Затем его UV целиком переносятся в собственный непересекающийся квадрат в [0, 1] x [0, 1].
+    1. Каждый объект разворачивается по отдельности с адаптивным зазором под размер своего тайла.
+    2. Затем его UV целиком переносятся в собственный непересекающийся квадрат [u0, u1] x [v0, v1].
     """
     weights = [compute_mesh_surface_area(obj) * HERO_BOOST.get(obj.name, 1.0) for obj in objs]
     tiles = pack_squares_shelf(weights, res, pad_px)
@@ -590,28 +624,28 @@ def create_disjoint_bake_uvs(objs, res, pad_px):
         else:
             bake_uv.active_render = True
 
-        # Индивидуальная развёртка ОДНОГО объекта в [0, 1] x [0, 1]
+        u0, v0, u1, v1 = tiles[idx]
+        tw = u1 - u0
+        th = v1 - v0
+        tile_px = max(tw * res, 48.0)
+
+        # Адаптивный зазор между UV-островами (~3 px в итоговом атласе):
+        # не съедает площадь на многодетальных мешах (Cube.024, Chairs), но исключает протечки
+        local_margin = max(0.002, min(0.012, float(bake_margin_px) / tile_px))
+
         select_only([obj])
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_all(action='SELECT')
         bpy.ops.uv.smart_project(
             angle_limit=math.radians(66.0),
-            island_margin=0.012,
+            island_margin=local_margin,
             area_weight=0.0,
             correct_aspect=True,
             scale_to_bounds=True,
         )
-        try:
-            bpy.ops.uv.pack_islands(margin=0.012)
-        except Exception:
-            pass
         bpy.ops.object.mode_set(mode='OBJECT')
 
         # Переносим UV строго в выделенный непересекающийся тайл [u0, u1] x [v0, v1]
-        u0, v0, u1, v1 = tiles[idx]
-        tw = u1 - u0
-        th = v1 - v0
-
         uv_data = obj.data.uv_layers["BakeUV"].data
         if len(uv_data) > 0:
             us = [d.uv[0] for d in uv_data]
@@ -619,7 +653,6 @@ def create_disjoint_bake_uvs(objs, res, pad_px):
             min_u, max_u = min(us), max(us)
             min_v, max_v = min(vs), max(vs)
             span = max(max_u - min_u, max_v - min_v, 1e-6)
-            # Если всё уже внутри [0, 1], сохраняем пропорции, иначе нормируем в [0, 1]
             if min_u < 0.0 or max_u > 1.0 or min_v < 0.0 or max_v > 1.0 or span < 0.85:
                 inv_span = 1.0 / span
                 for d in uv_data:
@@ -668,7 +701,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
     res = cfg["res"]
     log(f"--- Группа '{group_name}': {len(objs)} объектов, атлас {res}x{res} (0% overlap) ---")
 
-    create_disjoint_bake_uvs(objs, res, cfg["tile_pad_px"])
+    create_disjoint_bake_uvs(objs, res, cfg["tile_pad_px"], cfg["margin"])
 
     float_img = bpy.data.images.new(
         name=f"_raw_bake_{group_name}",
@@ -691,7 +724,6 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         nt.nodes.active = node
         temp_nodes.append((nt, node))
 
-    # Отключаем glossy и transmission, чтобы убрать зеркальные/чёрные полосы под острыми углами
     bake = scene.render.bake
     bake.use_pass_direct = True
     bake.use_pass_indirect = True
