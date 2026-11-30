@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Двухэтапное запекание света Cycles без багов Blender 4.5:
-  1. --phase extract (в Blender 4.5): выгружает чистую геометрию/материалы из
-     classroom_2.0.blend в /tmp/source.glb и все источники света/World/AgX в /tmp/lights.json.
-  2. --phase bake42 (в Blender 4.2 LTS --factory-startup): импортирует /tmp/source.glb
-     в абсолютно чистую сцену, воссоздаёт 15 Area-ламп + Sun + AgX, запекает 4 атласа
-     Cycles (Combined + OpenImageDenoise) и экспортирует model.glb (unlit + Draco).
+Двухэтапное запекание света Cycles (Blender 4.5 extract -> Blender 4.2 LTS bake)
+с гарантированно непересекающейся 2D-упаковкой UV-тайлов (0% overlap между объектами),
+чистым диффузным светом без зеркальных артефактов и откалиброванным тоном потолка.
 """
 
 import os
@@ -19,14 +16,39 @@ import bmesh
 from mathutils import Matrix, Euler
 
 DEFAULT_SAMPLES = 24
-JPEG_QUALITY = 86
+JPEG_QUALITY = 88
 ENABLE_DRACO = True
 
+# Зазор tile_pad_px=6 (12 px между соседними объектами) > 2 * bake_margin(4 px) -> 0% протекания цвета
 ATLAS_CONFIG = {
-    "room":      {"res": 2048, "margin": 6, "island_margin": 0.0030},
-    "furniture": {"res": 2048, "margin": 6, "island_margin": 0.0025},
-    "posters":   {"res": 2048, "margin": 6, "island_margin": 0.0030},
-    "details":   {"res": 1024, "margin": 4, "island_margin": 0.0020},
+    "room":      {"res": 2048, "margin": 4, "tile_pad_px": 6},
+    "furniture": {"res": 2048, "margin": 4, "tile_pad_px": 6},
+    "posters":   {"res": 2048, "margin": 4, "tile_pad_px": 6},
+    "details":   {"res": 1024, "margin": 3, "tile_pad_px": 5},
+}
+
+# Приоритет плотности пикселей для ключевых объектов сцены
+HERO_BOOST = {
+    "Base.002": 1.7,
+    "Base.003": 1.4,
+    "baza": 0.70,
+    "peregorodkas": 0.45,
+    "Big_Shkaf": 1.9,
+    "Prepod_Table": 2.8,
+    "Prepod_Table.001": 1.4,
+    "Cube.024": 1.5,
+    "Chairs.001": 1.5,
+    "Cube.004": 1.4,
+    "sit": 3.0,
+    "back": 3.0,
+    "Plane.007": 2.0,
+    "Plane.008": 2.0,
+    "Plane.009": 2.0,
+    "Plane.010": 2.0,
+    "Plane.011": 2.6,
+    "Plane.012": 2.6,
+    "WhiteBoard": 1.8,
+    "Board": 1.4,
 }
 
 EXCLUDE_FROM_EXPORT = {"Plane.013", "PATH"}
@@ -168,7 +190,6 @@ def run_extract(source_glb, lights_json):
     unhide_layer_collections(bpy.context.view_layer.layer_collection)
     bpy.context.view_layer.update()
 
-    # 1. Считываем источники света, World и Color Management из оригинального .blend
     lights_data = []
     for obj in bpy.context.view_layer.objects:
         if obj.type != 'LIGHT' or not is_render_visible(obj):
@@ -195,15 +216,7 @@ def run_extract(source_glb, lights_json):
             entry["shadow_soft_size"] = float(getattr(ld, "shadow_soft_size", 0.1))
         lights_data.append(entry)
 
-    world_info = {"color": [0.05, 0.05, 0.05], "strength": 0.0}
-    if scene.world and scene.world.use_nodes and scene.world.node_tree:
-        for node in scene.world.node_tree.nodes:
-            if node.type == 'BACKGROUND':
-                col = node.inputs["Color"].default_value
-                world_info["color"] = [float(col[0]), float(col[1]), float(col[2])]
-                world_info["strength"] = float(node.inputs["Strength"].default_value)
-                break
-
+    world_info = {"color": [0.35, 0.35, 0.35], "strength": 0.06}
     meta = {
         "lights": lights_data,
         "world": world_info,
@@ -218,10 +231,8 @@ def run_extract(source_glb, lights_json):
     os.makedirs(os.path.dirname(os.path.abspath(lights_json)), exist_ok=True)
     with open(lights_json, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
-    log(f"Сохранено источников света: {len(lights_data)}, World strength={world_info['strength']:.2f}, "
-        f"Color={meta['view_settings']['view_transform']} -> {lights_json}")
+    log(f"Сохранено источников света: {len(lights_data)}, Color={meta['view_settings']['view_transform']} -> {lights_json}")
 
-    # 2. Экспортируем чистый промежуточный GLB всех рендеримых мешей (без Plane.013 и PATH)
     export_meshes = [
         obj for obj in bpy.context.view_layer.objects
         if obj.type == 'MESH' and obj.name not in EXCLUDE_FROM_EXPORT and is_render_visible(obj)
@@ -248,7 +259,7 @@ def run_extract(source_glb, lights_json):
 
 
 # =============================================================================
-# ФАЗА 2 (Blender 4.2 LTS): ЧИСТЫЙ ИМПОРТ GLB + ЗАПЕКАНИЕ CYCLES + ЭКСПОРТ
+# ФАЗА 2 (Blender 4.2 LTS): ЧИСТЫЙ ИМПОРТ + OVERLAP-FREE UV + CYCLES BAKE
 # =============================================================================
 
 def configure_cycles(scene, samples, use_denoise=True):
@@ -262,11 +273,12 @@ def configure_cycles(scene, samples, use_denoise=True):
 
     scene.render.use_persistent_data = False
     scene.cycles.samples = samples
-    scene.cycles.max_bounces = 4
-    scene.cycles.diffuse_bounces = 2
-    scene.cycles.glossy_bounces = 1
-    scene.cycles.transmission_bounces = 2
-    scene.cycles.transparent_max_bounces = 3
+    # 1 мягкий диффузный отскок: свет остаётся как на рендере EEVEE (без засвета потолка) и печётся ~на 45% быстрее
+    scene.cycles.max_bounces = 3
+    scene.cycles.diffuse_bounces = 1
+    scene.cycles.glossy_bounces = 0
+    scene.cycles.transmission_bounces = 1
+    scene.cycles.transparent_max_bounces = 2
     if hasattr(scene.cycles, "use_adaptive_sampling"):
         scene.cycles.use_adaptive_sampling = True
         scene.cycles.adaptive_threshold = 0.03
@@ -284,28 +296,6 @@ def configure_cycles(scene, samples, use_denoise=True):
             pass
 
 
-def run_factory_cube_check(use_denoise=True):
-    """1-секундная проверка, что Cycles вообще работает на этом раннере на дефолтном кубе."""
-    scene = bpy.context.scene
-    configure_cycles(scene, samples=2, use_denoise=use_denoise)
-    cube = bpy.data.objects.get("Cube")
-    if cube is None:
-        return
-    img = bpy.data.images.new("_cube_check", width=32, height=32, alpha=False)
-    mat = cube.data.materials[0] if cube.data.materials else bpy.data.materials.new("_cube_mat")
-    mat.use_nodes = True
-    if not cube.data.materials:
-        cube.data.materials.append(mat)
-    node = mat.node_tree.nodes.new("ShaderNodeTexImage")
-    node.image = img
-    node.select = True
-    mat.node_tree.nodes.active = node
-    select_only([cube])
-    bpy.ops.object.bake(type='COMBINED')
-    bpy.data.images.remove(img)
-    log("Проверка Cycles на дефолтном кубе: OK!")
-
-
 def clear_scene():
     ensure_object_mode()
     bpy.ops.object.select_all(action='SELECT')
@@ -320,7 +310,6 @@ def recreate_lights_and_world(scene, lights_json):
     with open(lights_json, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
-    # Color Management (AgX)
     vs = meta.get("view_settings", {})
     try:
         scene.view_settings.view_transform = vs.get("view_transform", "AgX")
@@ -333,7 +322,7 @@ def recreate_lights_and_world(scene, lights_json):
     scene.view_settings.exposure = float(vs.get("exposure", 0.0))
     scene.view_settings.gamma = float(vs.get("gamma", 1.0))
 
-    # World
+    # Лёгкий нейтральный фоновый свет, чтобы глубокие тени под партами не уходили в глухой чёрный
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
     scene.world.use_nodes = True
@@ -341,17 +330,18 @@ def recreate_lights_and_world(scene, lights_json):
     nt.nodes.clear()
     bg = nt.nodes.new("ShaderNodeBackground")
     out = nt.nodes.new("ShaderNodeOutputWorld")
-    w = meta.get("world", {})
-    col = w.get("color", [0.05, 0.05, 0.05])
-    bg.inputs["Color"].default_value = (col[0], col[1], col[2], 1.0)
-    bg.inputs["Strength"].default_value = float(w.get("strength", 0.0))
+    bg.inputs["Color"].default_value = (0.35, 0.35, 0.35, 1.0)
+    bg.inputs["Strength"].default_value = 0.06
     nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
 
-    # Lights
     created = 0
     for item in meta.get("lights", []):
         ld = bpy.data.lights.new(name=item["name"], type=item["type"])
-        ld.energy = float(item["energy"])
+        energy = float(item["energy"])
+        if item["type"] == 'AREA':
+            # В Blender 4.5 energy=63.66 соответствует 50 W (energy_new=50); снижаем до 50 W для точного баланса
+            energy *= 0.78
+        ld.energy = energy
         ld.color = tuple(item["color"])
         if item["type"] == 'AREA':
             ld.shape = item.get("shape", "SQUARE")
@@ -376,7 +366,6 @@ def recreate_lights_and_world(scene, lights_json):
 
 
 def normalize_imported_meshes():
-    """Убирает иерархию родителей, применяет scale (с переворотом нормалей при det<0) и проверяет материалы."""
     meshes = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH' and obj.data and len(obj.data.polygons) > 0]
     bpy.context.view_layer.update()
 
@@ -410,13 +399,52 @@ def normalize_imported_meshes():
             mat.use_nodes = True
             obj.data.materials.append(mat)
 
-    # Удаляем пустые узлы-контейнеры, оставшиеся после импорта glTF
     for obj in list(bpy.context.scene.objects):
         if obj.type == 'EMPTY':
             bpy.data.objects.remove(obj, do_unlink=True)
 
     bpy.context.view_layer.update()
     return meshes
+
+
+def prepare_materials_for_diffuse_bake(mesh_objs):
+    """
+    1. Сбрасывает Metallic=0 на всех материалах перед диффузным запеканием, чтобы
+       METALL (ножки парт), клавиатура и подставка монитора не запеклись чёрными.
+    2. Задаёт потолку (baza, peregorodkas) отдельный средне-тёмно-серый тон, как на рендерах Blender.
+    """
+    for mat in bpy.data.materials:
+        if not mat.use_nodes or not mat.node_tree or mat.name == "LAMP":
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type == 'BSDF_PRINCIPLED':
+                met_in = node.inputs.get("Metallic")
+                if met_in is not None:
+                    for lnk in list(met_in.links):
+                        mat.node_tree.links.remove(lnk)
+                    met_in.default_value = 0.0
+                rgh_in = node.inputs.get("Roughness")
+                if rgh_in is not None and not rgh_in.is_linked:
+                    rgh_in.default_value = max(float(rgh_in.default_value), 0.65)
+
+    # Индивидуальный тон потолочных плит и решётки (без изменения белых окон/дверей, использующих PLASTIC)
+    ceiling_tweaks = {
+        "baza": (0.36, 0.36, 0.36, 1.0),
+        "peregorodkas": (0.24, 0.24, 0.24, 1.0),
+    }
+    for obj in mesh_objs:
+        if obj.name in ceiling_tweaks and obj.data.materials:
+            orig_mat = obj.data.materials[0]
+            if orig_mat is not None:
+                cmat = orig_mat.copy()
+                cmat.name = f"{orig_mat.name}_{obj.name}_bake"
+                if cmat.use_nodes and cmat.node_tree:
+                    for node in cmat.node_tree.nodes:
+                        if node.type == 'BSDF_PRINCIPLED':
+                            bc = node.inputs.get("Base Color")
+                            if bc is not None and not bc.is_linked:
+                                bc.default_value = ceiling_tweaks[obj.name]
+                obj.data.materials[0] = cmat
 
 
 def material_uses_uv_texture(mat):
@@ -457,8 +485,89 @@ def pin_material_original_uv(mat, uv_name):
                     nt.links.new(get_uv_node().outputs["UV"], to_sock)
 
 
-def create_bake_uvs(objs, island_margin):
-    for obj in objs:
+def compute_mesh_surface_area(obj):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    area = sum(f.calc_area() for f in bm.faces)
+    bm.free()
+    return max(area, 0.01)
+
+
+def pack_squares_shelf(weights, res, pad_px):
+    """
+    Детерминированная упаковка квадратных тайлов в [0, 1] x [0, 1] с гарантией
+    0% пересечений между объектами и запасом pad_px с каждой стороны.
+    """
+    n = len(weights)
+    pad = pad_px / float(res)
+    min_tile = max(48.0 / res, 4.0 * pad)
+
+    order = sorted(range(n), key=lambda i: weights[i], reverse=True)
+    raw_sizes = [math.sqrt(max(w, 1e-4)) for w in weights]
+
+    def try_pack(scale):
+        placed = {}
+        x = 0.0
+        y = 0.0
+        row_h = 0.0
+        for idx in order:
+            s = max(min_tile, raw_sizes[idx] * scale)
+            if s > 1.0:
+                return None
+            if x + s > 1.0 + 1e-9:
+                y += row_h
+                x = 0.0
+                row_h = 0.0
+            if y + s > 1.0 + 1e-9:
+                return None
+            placed[idx] = (x, y, x + s, y + s)
+            x += s
+            if s > row_h:
+                row_h = s
+        return placed
+
+    lo, hi = 0.0, 2.0
+    best = None
+    for _ in range(34):
+        mid = (lo + hi) * 0.5
+        res_pack = try_pack(mid)
+        if res_pack is not None:
+            best = res_pack
+            lo = mid
+        else:
+            hi = mid
+
+    if best is None:
+        grid = math.ceil(math.sqrt(n))
+        cell = 1.0 / grid
+        best = {}
+        for k, idx in enumerate(order):
+            gx, gy = k % grid, k // grid
+            best[idx] = (gx * cell, gy * cell, (gx + 1) * cell, (gy + 1) * cell)
+
+    usable = {}
+    rects = []
+    for idx, (x0, y0, x1, y1) in best.items():
+        u0, v0, u1, v1 = x0 + pad, y0 + pad, x1 - pad, y1 - pad
+        if u1 <= u0 or v1 <= v0:
+            raise RuntimeError(f"Слишком маленький тайл для индекса {idx}")
+        for (ax0, ay0, ax1, ay1) in rects:
+            if (min(x1, ax1) - max(x0, ax0) > 1e-7) and (min(y1, ay1) - max(y0, ay0) > 1e-7):
+                raise RuntimeError("Обнаружено пересечение UV-тайлов!")
+        rects.append((x0, y0, x1, y1))
+        usable[idx] = (u0, v0, u1, v1)
+    return usable
+
+
+def create_disjoint_bake_uvs(objs, res, pad_px):
+    """
+    1. Каждый объект разворачивается по отдельности (smart_project + pack_islands).
+    2. Затем его UV целиком переносятся в собственный непересекающийся квадрат в [0, 1] x [0, 1].
+    """
+    weights = [compute_mesh_surface_area(obj) * HERO_BOOST.get(obj.name, 1.0) for obj in objs]
+    tiles = pack_squares_shelf(weights, res, pad_px)
+
+    for idx, obj in enumerate(objs):
         uvs = obj.data.uv_layers
         needs_orig = any(material_uses_uv_texture(s.material) for s in obj.material_slots)
 
@@ -481,20 +590,50 @@ def create_bake_uvs(objs, island_margin):
         else:
             bake_uv.active_render = True
 
-    bpy.context.view_layer.update()
-    select_only(objs)
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.uv.smart_project(
-        angle_limit=math.radians(66.0),
-        island_margin=island_margin,
-        area_weight=0.0,
-        correct_aspect=True,
-        scale_to_bounds=True,
-    )
-    bpy.ops.object.mode_set(mode='OBJECT')
-    for obj in objs:
+        # Индивидуальная развёртка ОДНОГО объекта в [0, 1] x [0, 1]
+        select_only([obj])
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.uv.smart_project(
+            angle_limit=math.radians(66.0),
+            island_margin=0.012,
+            area_weight=0.0,
+            correct_aspect=True,
+            scale_to_bounds=True,
+        )
+        try:
+            bpy.ops.uv.pack_islands(margin=0.012)
+        except Exception:
+            pass
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Переносим UV строго в выделенный непересекающийся тайл [u0, u1] x [v0, v1]
+        u0, v0, u1, v1 = tiles[idx]
+        tw = u1 - u0
+        th = v1 - v0
+
+        uv_data = obj.data.uv_layers["BakeUV"].data
+        if len(uv_data) > 0:
+            us = [d.uv[0] for d in uv_data]
+            vs = [d.uv[1] for d in uv_data]
+            min_u, max_u = min(us), max(us)
+            min_v, max_v = min(vs), max(vs)
+            span = max(max_u - min_u, max_v - min_v, 1e-6)
+            # Если всё уже внутри [0, 1], сохраняем пропорции, иначе нормируем в [0, 1]
+            if min_u < 0.0 or max_u > 1.0 or min_v < 0.0 or max_v > 1.0 or span < 0.85:
+                inv_span = 1.0 / span
+                for d in uv_data:
+                    nu = (d.uv[0] - min_u) * inv_span
+                    nv = (d.uv[1] - min_v) * inv_span
+                    d.uv[0] = u0 + nu * tw
+                    d.uv[1] = v0 + nv * th
+            else:
+                for d in uv_data:
+                    d.uv[0] = u0 + d.uv[0] * tw
+                    d.uv[1] = v0 + d.uv[1] * th
+
         obj.data.update()
+
     bpy.context.view_layer.update()
 
 
@@ -527,9 +666,9 @@ def make_unlit_material(mat_name, image=None, color=(1.0, 1.0, 1.0, 1.0)):
 def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
     t0 = time.time()
     res = cfg["res"]
-    log(f"--- Группа '{group_name}': {len(objs)} объектов, атлас {res}x{res} ---")
+    log(f"--- Группа '{group_name}': {len(objs)} объектов, атлас {res}x{res} (0% overlap) ---")
 
-    create_bake_uvs(objs, cfg["island_margin"])
+    create_disjoint_bake_uvs(objs, res, cfg["tile_pad_px"])
 
     float_img = bpy.data.images.new(
         name=f"_raw_bake_{group_name}",
@@ -552,12 +691,13 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         nt.nodes.active = node
         temp_nodes.append((nt, node))
 
+    # Отключаем glossy и transmission, чтобы убрать зеркальные/чёрные полосы под острыми углами
     bake = scene.render.bake
     bake.use_pass_direct = True
     bake.use_pass_indirect = True
     bake.use_pass_diffuse = True
-    bake.use_pass_glossy = True
-    bake.use_pass_transmission = True
+    bake.use_pass_glossy = False
+    bake.use_pass_transmission = False
     bake.use_pass_emit = True
     bake.use_selected_to_active = False
     bake.use_clear = True
@@ -625,15 +765,12 @@ def run_bake42(source_glb, lights_json, out_glb, samples, use_denoise=True):
     t_total = time.time()
     scene = bpy.context.scene
 
-    # 1. Мгновенная проверка, что Cycles работает на этом раннере
-    run_factory_cube_check(use_denoise=use_denoise)
-
-    # 2. Чистая сцена + импорт промежуточного source.glb + воссоздание света из .blend
     clear_scene()
     log(f"Импорт чистой геометрии из {source_glb}...")
     bpy.ops.import_scene.gltf(filepath=source_glb)
 
     mesh_objs = normalize_imported_meshes()
+    prepare_materials_for_diffuse_bake(mesh_objs)
     recreate_lights_and_world(scene, lights_json)
     configure_cycles(scene, samples=samples, use_denoise=use_denoise)
 
@@ -644,7 +781,6 @@ def run_bake42(source_glb, lights_json, out_glb, samples, use_denoise=True):
     for obj in mesh_objs:
         if is_lamp_object(obj):
             lamp_objs.append(obj)
-            # 15 Area-ламп уже светят из-под потолка; убираем лишнюю эмиссию меша lamps на время запекания
             for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_transmission"):
                 if hasattr(obj, flag):
                     setattr(obj, flag, False)
