@@ -35,36 +35,80 @@ jobs:
           tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
           /tmp/blender/blender --version
 
-      - name: Bake lighting into model.glb
+      - name: Prepare, smoke-test and bake model.glb
         run: |
+          set -euo pipefail
           test -f bake/classroom_2.0.blend || { echo "Не найден bake/classroom_2.0.blend"; exit 1; }
           test -f bake/bake_classroom.py || { echo "Не найден bake/bake_classroom.py"; exit 1; }
-          rm -f practice_of_educational_environment/model.glb /tmp/*.crash.txt
+          rm -f practice_of_educational_environment/model.glb /tmp/prepared.blend /tmp/*.crash.txt
 
-          set +e
-          /tmp/blender/blender --background -t 4 bake/classroom_2.0.blend \
+          # Фаза 1: очистка, триангуляция, UV-развёртка -> чистый /tmp/prepared.blend
+          /tmp/blender/blender --background bake/classroom_2.0.blend \
             --python-exit-code 1 \
             --python bake/bake_classroom.py \
-            -- practice_of_educational_environment/model.glb \
-            --samples "${{ inputs.samples }}" \
-            --cpu
-          CODE=$?
-          if [ $CODE -eq 139 ]; then
-            echo "Обнаружен segfault в многопоточном TBB — перезапускаем в безопасном режиме (-t 1)..."
-            rm -f practice_of_educational_environment/model.glb /tmp/*.crash.txt
-            /tmp/blender/blender --background -t 1 bake/classroom_2.0.blend \
+            -- --phase prepare --prepared /tmp/prepared.blend
+
+          test -s /tmp/prepared.blend || { echo "Не удалось создать /tmp/prepared.blend"; exit 1; }
+
+          run_smoke() {
+            local bin="$1"
+            local extra="$2"
+            rm -f /tmp/*.crash.txt
+            "$bin" --background /tmp/prepared.blend \
               --python-exit-code 1 \
               --python bake/bake_classroom.py \
-              -- practice_of_educational_environment/model.glb \
-              --samples "${{ inputs.samples }}" \
-              --cpu
-            CODE=$?
+              -- --phase smoke $extra
+          }
+
+          BLENDER_BIN="/tmp/blender/blender"
+          EXTRA_FLAGS=""
+
+          set +e
+          run_smoke "$BLENDER_BIN" ""
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "Smoke-тест с denoise упал (код $RC), пробуем --no-denoise..."
+            run_smoke "$BLENDER_BIN" "--no-denoise"
+            RC=$?
+            if [ $RC -eq 0 ]; then
+              EXTRA_FLAGS="--no-denoise"
+            fi
+          fi
+
+          # Автооткат на Blender 4.5.0, если проблема в самой сборке 4.5.17
+          if [ $RC -ne 0 ]; then
+            echo "Blender 4.5.17 упал на smoke-тесте (код $RC), скачиваем Blender 4.5.0..."
+            curl -fSL "https://download.blender.org/release/Blender4.5/blender-4.5.0-linux-x64.tar.xz" -o /tmp/blender450.tar.xz
+            mkdir -p /tmp/blender450
+            tar -xf /tmp/blender450.tar.xz -C /tmp/blender450 --strip-components=1
+            BLENDER_BIN="/tmp/blender450/blender"
+            "$BLENDER_BIN" --version
+            EXTRA_FLAGS=""
+            run_smoke "$BLENDER_BIN" ""
+            RC=$?
+            if [ $RC -ne 0 ]; then
+              run_smoke "$BLENDER_BIN" "--no-denoise"
+              RC=$?
+              if [ $RC -eq 0 ]; then
+                EXTRA_FLAGS="--no-denoise"
+              fi
+            fi
           fi
           set -e
-          exit $CODE
 
-      - name: Verify baked model
-        run: |
+          if [ $RC -ne 0 ]; then
+            echo "Smoke-тест не прошёл ни в одной конфигурации (код $RC)"
+            exit $RC
+          fi
+
+          echo "Smoke-тест пройден! Запускаем полное запекание ($BLENDER_BIN $EXTRA_FLAGS)..."
+          "$BLENDER_BIN" --background /tmp/prepared.blend \
+            --python-exit-code 1 \
+            --python bake/bake_classroom.py \
+            -- --phase bake \
+               --output practice_of_educational_environment/model.glb \
+               --samples "${{ inputs.samples }}" $EXTRA_FLAGS
+
           test -s practice_of_educational_environment/model.glb || { echo "Новый model.glb не создан"; exit 1; }
           ls -lh practice_of_educational_environment/model.glb
 
