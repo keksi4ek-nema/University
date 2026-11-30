@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Быстрое и надёжное запекание света Cycles (Combined Lightmap + Color Management сцены)
-из classroom_2.0.blend в оптимизированный model.glb (KHR_materials_unlit + Draco)
-для GitHub Pages.
-
-Запуск:
-    blender --background bake/classroom_2.0.blend --python-exit-code 1 \
-      --python bake/bake_classroom.py \
-      -- practice_of_educational_environment/model.glb --samples 24 --cpu
+Стабильное запекание света Cycles (Combined Lightmap + AgX) из classroom_2.0.blend
+в оптимизированный model.glb (KHR_materials_unlit + Draco) для GitHub Pages.
 """
 
 import os
@@ -21,10 +15,9 @@ from mathutils import Matrix
 
 DEFAULT_SAMPLES = 24
 USE_DENOISE = True
-JPEG_QUALITY = 85
+JPEG_QUALITY = 86
 ENABLE_DRACO = True
 
-# Сбалансированные разрешения под 4-ядерный CPU GitHub Actions (укладывается в ~10–15 мин)
 ATLAS_CONFIG = {
     "room":      {"res": 2048, "margin": 6, "island_margin": 0.0030},
     "furniture": {"res": 2048, "margin": 6, "island_margin": 0.0025},
@@ -32,14 +25,18 @@ ATLAS_CONFIG = {
     "details":   {"res": 1024, "margin": 4, "island_margin": 0.0020},
 }
 
+# Объекты, которые не должны попадать в model.glb (внешний фон за окнами и кривая пути)
+EXCLUDE_FROM_EXPORT = {"Plane.013", "PATH"}
+
+# Остаточные атрибуты, вызывающие segfault при синхронизации в Cycles 4.5
+BAD_ATTR_NAMES = {"instance_index", "instance_random"}
+
 
 def parse_cli_args():
     blend_dir = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.getcwd()
     out_path = os.path.join(blend_dir, "model.glb")
     samples = DEFAULT_SAMPLES
     force_cpu = False
-    use_adaptive = False
-    use_denoise = False  # [PATCHED_PER_OBJECT_BAKE]
 
     if "--" in sys.argv:
         args = sys.argv[sys.argv.index("--") + 1:]
@@ -52,19 +49,13 @@ def parse_cli_args():
             elif a == "--cpu":
                 force_cpu = True
                 i += 1
-            elif a == "--adaptive":
-                use_adaptive = True
-                i += 1
-            elif a == "--denoise":
-                use_denoise = True
-                i += 1
             elif not a.startswith("--"):
                 out_path = os.path.abspath(a)
                 i += 1
             else:
                 i += 1
 
-    return out_path, samples, force_cpu, use_adaptive, use_denoise
+    return out_path, samples, force_cpu
 
 
 def log(msg):
@@ -74,44 +65,12 @@ def log(msg):
 def set_cycles_device(scene, force_cpu=False):
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
-
     try:
         prefs = bpy.context.preferences.addons['cycles'].preferences
-    except Exception:
-        prefs = None
-
-    if force_cpu or prefs is None:
-        if prefs is not None:
-            try:
-                prefs.compute_device_type = 'NONE'
-            except Exception:
-                pass
-        log(f"Устройство Cycles: CPU (потоков: {os.cpu_count() or 1}, OpenImageDenoise={USE_DENOISE})")
-        return
-
-    for backend in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
-        try:
-            prefs.compute_device_type = backend
-            prefs.get_devices()
-            gpu_found = False
-            for dev in prefs.devices:
-                if dev.type == backend:
-                    dev.use = True
-                    gpu_found = True
-                else:
-                    dev.use = False
-            if gpu_found:
-                scene.cycles.device = 'GPU'
-                log(f"Устройство Cycles: GPU ({backend})")
-                return
-        except Exception:
-            continue
-
-    try:
         prefs.compute_device_type = 'NONE'
     except Exception:
         pass
-    log(f"Устройство Cycles: CPU (потоков: {os.cpu_count() or 1}, OpenImageDenoise={USE_DENOISE})")
+    log(f"Устройство Cycles: CPU (OpenImageDenoise={USE_DENOISE})")
 
 
 def unhide_layer_collections(layer_col):
@@ -210,86 +169,110 @@ def ensure_default_material(obj):
                 obj.data.materials[i] = fallback
 
 
-def prepare_meshes_from_depsgraph(raw_objs):
-    log(f"Снимок вычисленной геометрии для {len(raw_objs)} объектов через Depsgraph...")
+def sanitize_mesh_attributes(obj):
+    """Удаляет проблемные атрибуты Geometry Nodes и legacy custom split normals."""
+    mesh = obj.data
+
+    # 1. Удаляем остаточные instance_index / instance_random
+    for attr_name in list(BAD_ATTR_NAMES):
+        attr = mesh.attributes.get(attr_name)
+        if attr is not None:
+            try:
+                mesh.attributes.remove(attr)
+            except Exception:
+                pass
+
+    # 2. Очищаем legacy CD_CUSTOMLOOPNORMAL (type=41), вызывающий segfault в Cycles 4.5
+    if hasattr(mesh, "has_custom_normals") and mesh.has_custom_normals:
+        select_only([obj])
+        try:
+            bpy.ops.mesh.customdata_custom_splitnormals_clear()
+        except Exception:
+            pass
+
+    mesh.validate(verbose=False, clean_customdata=True)
+    mesh.update()
+
+
+def prepare_meshes(raw_objs):
+    log(f"Подготовка и очистка {len(raw_objs)} мешей...")
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
-    snapshots = []
+    # Шаг 1: снимаем evaluated-меши ТОЛЬКО для объектов с модификаторами
+    mod_snapshots = {}
     for obj in raw_objs:
-        try:
+        if obj.modifiers:
             eval_obj = obj.evaluated_get(depsgraph)
             eval_mesh = bpy.data.meshes.new_from_object(
                 eval_obj,
-                preserve_all_data_layers=True,
+                preserve_all_data_layers=False,
                 depsgraph=depsgraph,
             )
-        except Exception as exc:
-            log(f"Пропуск {obj.name} ({obj.type}): {exc}")
-            continue
-
-        if eval_mesh is None or len(eval_mesh.polygons) == 0:
-            if eval_mesh is not None:
+            if eval_mesh is not None and len(eval_mesh.polygons) > 0:
+                slot_mats = [slot.material for slot in eval_obj.material_slots]
+                if slot_mats and len(eval_mesh.materials) == len(slot_mats):
+                    for idx, m in enumerate(slot_mats):
+                        if m is not None and eval_mesh.materials[idx] is None:
+                            eval_mesh.materials[idx] = m
+                mod_snapshots[obj.name] = (eval_mesh, obj.matrix_world.copy())
+            elif eval_mesh is not None:
                 bpy.data.meshes.remove(eval_mesh)
+
+    # Шаг 2: применяем модификаторы, масштаб и очищаем битые атрибуты
+    ready = []
+    cleared_normals = 0
+    cleared_attrs = 0
+
+    for obj in raw_objs:
+        unhide_for_ops(obj)
+        obj.lock_location = (False, False, False)
+        obj.lock_rotation = (False, False, False)
+        obj.lock_scale = (False, False, False)
+
+        world_mat = obj.matrix_world.copy()
+        if obj.name in mod_snapshots:
+            new_mesh, world_mat = mod_snapshots[obj.name]
+            obj.modifiers.clear()
+            obj.parent = None
+            obj.data = new_mesh
+        else:
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
+            if obj.parent is not None:
+                obj.parent = None
+
+        if not obj.data or len(obj.data.polygons) == 0:
             continue
 
-        slot_mats = [slot.material for slot in eval_obj.material_slots]
-        if slot_mats and len(eval_mesh.materials) == len(slot_mats):
-            for idx, m in enumerate(slot_mats):
-                if m is not None and eval_mesh.materials[idx] is None:
-                    eval_mesh.materials[idx] = m
-
-        snapshots.append((obj, eval_mesh, obj.matrix_world.copy()))
-
-    log(f"Применение чистых мешей и масштаба для {len(snapshots)} объектов...")
-    ready = []
-    old_non_mesh_objs = []
-
-    for orig_obj, new_mesh, world_mat in snapshots:
-        if orig_obj.type == 'MESH':
-            target_obj = orig_obj
-            target_obj.modifiers.clear()
-            target_obj.parent = None
-            target_obj.data = new_mesh
-        else:
-            orig_name = orig_obj.name
-            target_cols = list(orig_obj.users_collection) or [bpy.context.scene.collection]
-            orig_obj.name = f"__old_{orig_name}"
-            target_obj = bpy.data.objects.new(orig_name, new_mesh)
-            for col in target_cols:
-                col.objects.link(target_obj)
-            old_non_mesh_objs.append(orig_obj)
-
-        unhide_for_ops(target_obj)
-        target_obj.lock_location = (False, False, False)
-        target_obj.lock_rotation = (False, False, False)
-        target_obj.lock_scale = (False, False, False)
-
+        # Применяем масштаб прямо в вершины меша
         loc, rot, scale = world_mat.decompose()
         if (abs(scale.x) > 1e-6 and abs(scale.y) > 1e-6 and abs(scale.z) > 1e-6
                 and (abs(scale.x - 1.0) > 1e-5 or abs(scale.y - 1.0) > 1e-5 or abs(scale.z - 1.0) > 1e-5)):
             scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
-            new_mesh.transform(scale_mat)
+            obj.data.transform(scale_mat)
             if scale.x * scale.y * scale.z < 0.0:
                 bm = bmesh.new()
-                bm.from_mesh(new_mesh)
+                bm.from_mesh(obj.data)
                 for face in bm.faces:
                     face.normal_flip()
-                bm.to_mesh(new_mesh)
+                bm.to_mesh(obj.data)
                 bm.free()
-            target_obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
+            obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
         else:
-            target_obj.matrix_world = world_mat
+            obj.matrix_world = world_mat
 
-        new_mesh.validate(verbose=False, clean_customdata=False)
-        new_mesh.update()
-        ensure_default_material(target_obj)
-        ready.append(target_obj)
+        if any(obj.data.attributes.get(n) is not None for n in BAD_ATTR_NAMES):
+            cleared_attrs += 1
+        if hasattr(obj.data, "has_custom_normals") and obj.data.has_custom_normals:
+            cleared_normals += 1
 
-    for old_obj in old_non_mesh_objs:
-        bpy.data.objects.remove(old_obj, do_unlink=True)
+        sanitize_mesh_attributes(obj)
+        ensure_default_material(obj)
+        ready.append(obj)
 
     bpy.context.view_layer.update()
+    log(f"Очищено: custom_normals={cleared_normals}, instance_attrs={cleared_attrs}, готово мешей={len(ready)}")
     return ready
 
 
@@ -339,6 +322,7 @@ def make_unlit_material(mat_name, image=None, color=(1.0, 1.0, 1.0, 1.0)):
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     out.location = (320, 0)
 
+    # Background -> Material Output экспортируется Khronos glTF I/O как KHR_materials_unlit
     bg = nt.nodes.new("ShaderNodeBackground")
     bg.location = (60, 0)
     bg.inputs["Strength"].default_value = 1.0
@@ -404,11 +388,8 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         bake.target = 'IMAGE_TEXTURES'
 
     bpy.context.view_layer.update()
-    for idx, obj in enumerate(objs):
-        log(f"  [{group_name}] ({idx + 1}/{len(objs)}) запекаем '{obj.name}'...")
-        bake.use_clear = (idx == 0)
-        select_only([obj])
-        bpy.ops.object.bake(type='COMBINED')
+    select_only(objs)
+    bpy.ops.object.bake(type='COMBINED')
 
     for nt, node in temp_nodes:
         try:
@@ -416,6 +397,7 @@ def bake_atlas_group(scene, group_name, objs, cfg, temp_dir):
         except Exception:
             pass
 
+    # Применяем точный Color Management сцены (AgX) при сохранении в sRGB JPEG
     jpg_path = os.path.join(temp_dir, f"baked_{group_name}.jpg")
     scene.render.image_settings.file_format = 'JPEG'
     scene.render.image_settings.color_mode = 'RGB'
@@ -464,7 +446,7 @@ def export_glb(objs, filepath):
 
 def main():
     t_total = time.time()
-    out_glb, samples, force_cpu, use_adaptive, use_denoise = parse_cli_args()
+    out_glb, samples, force_cpu = parse_cli_args()
     scene = bpy.context.scene
     set_cycles_device(scene, force_cpu=force_cpu)
 
@@ -476,16 +458,16 @@ def main():
     scene.cycles.transmission_bounces = 2
     scene.cycles.transparent_max_bounces = 3
     if hasattr(scene.cycles, "use_adaptive_sampling"):
-        scene.cycles.use_adaptive_sampling = use_adaptive
+        scene.cycles.use_adaptive_sampling = True
         scene.cycles.adaptive_threshold = 0.03
     if hasattr(scene.cycles, "use_denoising"):
-        scene.cycles.use_denoising = use_denoise
-    if use_denoise and hasattr(scene.cycles, "denoiser"):
+        scene.cycles.use_denoising = USE_DENOISE
+    if USE_DENOISE and hasattr(scene.cycles, "denoiser"):
         try:
             scene.cycles.denoiser = 'OPENIMAGEDENOISE'
         except Exception:
             pass
-    if use_denoise and hasattr(scene.cycles, "denoising_input_passes"):
+    if USE_DENOISE and hasattr(scene.cycles, "denoising_input_passes"):
         try:
             scene.cycles.denoising_input_passes = 'RGB_ALBEDO_NORMAL'
         except Exception:
@@ -497,14 +479,22 @@ def main():
     unhide_layer_collections(bpy.context.view_layer.layer_collection)
     bpy.context.view_layer.update()
 
-    raw_objs = [
-        obj for obj in bpy.context.view_layer.objects
-        if obj.type in ('MESH', 'CURVE', 'SURFACE', 'FONT', 'META') and is_render_visible(obj)
-    ]
-    if not raw_objs:
-        raise RuntimeError("В сцене не найдено видимых для рендера объектов.")
+    # Убираем внешнюю плоскость Plane.013 и кривую PATH, чтобы Plane.013 не перекрывал Sun
+    for excl_name in EXCLUDE_FROM_EXPORT:
+        excl_obj = bpy.data.objects.get(excl_name)
+        if excl_obj is not None:
+            excl_obj.hide_render = True
+            if hasattr(excl_obj, "visible_shadow"):
+                excl_obj.visible_shadow = False
 
-    mesh_objs = prepare_meshes_from_depsgraph(raw_objs)
+    raw_meshes = [
+        obj for obj in bpy.context.view_layer.objects
+        if obj.type == 'MESH' and obj.name not in EXCLUDE_FROM_EXPORT and is_render_visible(obj)
+    ]
+    if not raw_meshes:
+        raise RuntimeError("В сцене не найдено видимых для рендера мешей.")
+
+    mesh_objs = prepare_meshes(raw_meshes)
 
     lamp_objs = []
     blend_objs = []
@@ -513,6 +503,11 @@ def main():
     for obj in mesh_objs:
         if is_lamp_object(obj):
             lamp_objs.append(obj)
+            # 15 Area-ламп уже освещают комнату как в EEVEE; отключаем лишнюю эмиссию меша lamps
+            # на время запекания, чтобы не было двойного пересвета и шума
+            for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_transmission"):
+                if hasattr(obj, flag):
+                    setattr(obj, flag, False)
         elif is_blend_object(obj):
             blend_objs.append(obj)
         else:
@@ -551,6 +546,9 @@ def main():
         if lamp_objs:
             lamp_mat = make_unlit_material("Mat_Baked_LAMP", color=(1.0, 1.0, 1.0, 1.0))
             for obj in lamp_objs:
+                for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_transmission"):
+                    if hasattr(obj, flag):
+                        setattr(obj, flag, True)
                 obj.data.materials.clear()
                 obj.data.materials.append(lamp_mat)
 

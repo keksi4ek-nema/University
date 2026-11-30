@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       samples:
-        description: 'Количество сэмплов Cycles (24 — быстро и чисто с шумодавом, 36–48 — выше качество)'
+        description: 'Количество сэмплов Cycles (24 — оптимально с шумодавом)'
         required: true
         default: '24'
         type: string
@@ -29,11 +29,7 @@ jobs:
         run: |
           BASE_URL="https://download.blender.org/release/Blender4.5/"
           TARBALL=$(curl -fsSL "$BASE_URL" | grep -oE 'blender-4\.5\.[0-9]+-linux-x64\.tar\.xz' | sort -V | tail -n 1)
-          if [ -z "$TARBALL" ]; then
-            echo "Не удалось найти архив Blender 4.5 LTS"
-            exit 1
-          fi
-          echo "Скачиваем $TARBALL..."
+          test -n "$TARBALL" || { echo "Не удалось найти архив Blender 4.5 LTS"; exit 1; }
           curl -fSL "${BASE_URL}${TARBALL}" -o /tmp/blender.tar.xz
           mkdir -p /tmp/blender
           tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
@@ -44,12 +40,31 @@ jobs:
           test -f bake/classroom_2.0.blend || { echo "Не найден bake/classroom_2.0.blend"; exit 1; }
           test -f bake/bake_classroom.py || { echo "Не найден bake/bake_classroom.py"; exit 1; }
           rm -f practice_of_educational_environment/model.glb /tmp/*.crash.txt
-          /tmp/blender/blender --background bake/classroom_2.0.blend \
+
+          set +e
+          /tmp/blender/blender --background -t 4 bake/classroom_2.0.blend \
             --python-exit-code 1 \
             --python bake/bake_classroom.py \
             -- practice_of_educational_environment/model.glb \
             --samples "${{ inputs.samples }}" \
             --cpu
+          CODE=$?
+          if [ $CODE -eq 139 ]; then
+            echo "Обнаружен segfault в многопоточном TBB — перезапускаем в безопасном режиме (-t 1)..."
+            rm -f practice_of_educational_environment/model.glb /tmp/*.crash.txt
+            /tmp/blender/blender --background -t 1 bake/classroom_2.0.blend \
+              --python-exit-code 1 \
+              --python bake/bake_classroom.py \
+              -- practice_of_educational_environment/model.glb \
+              --samples "${{ inputs.samples }}" \
+              --cpu
+            CODE=$?
+          fi
+          set -e
+          exit $CODE
+
+      - name: Verify baked model
+        run: |
           test -s practice_of_educational_environment/model.glb || { echo "Новый model.glb не создан"; exit 1; }
           ls -lh practice_of_educational_environment/model.glb
 
@@ -58,8 +73,7 @@ jobs:
         run: |
           ls -la /tmp/*.crash.txt 2>/dev/null || true
           cat /tmp/*.crash.txt 2>/dev/null || true
-          
-          
+
       - name: Upload baked model artifact
         uses: actions/upload-artifact@v4
         with:
