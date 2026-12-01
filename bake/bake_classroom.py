@@ -179,7 +179,7 @@ def classify_object(obj):
                 "Ruler", "Treugol", "Cylinder", "Cube.005", "Icosphere",
                 "for_hand", "for_hand.001", "for_hand.002"):
         return "posters"
-    if name in ("Cube.024", "Cube.025"):
+    if name in ("Cube.024", "Cube.025", "Cube.026"):
         return "desks"
     if name in ("Big_Shkaf", "Shkaf", "Prepod_Table", "Prepod_Table.001",
                 "Chairs", "Chairs.001", "Chairs.002", "Chairs.003",
@@ -410,24 +410,19 @@ def normalize_imported_meshes():
         if has_scale:
             scale_mat = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
             bmesh.ops.transform(bm, matrix=scale_mat, verts=bm.verts)
-            # При отрицательном определителе scale bmesh.ops.transform выворачивает нормали наизнанку —
-            # всегда возвращаем их обратно (чинит чёрные стулья Chairs.001 / Chairs.002 и Lamp)
-            if scale.x * scale.y * scale.z < 0.0:
-                for face in bm.faces:
-                    face.normal_flip()
-                fixed_normals.append(f"{obj.name}(neg_scale)")
             obj.matrix_world = Matrix.LocRotScale(loc, rot, (1.0, 1.0, 1.0))
             changed = True
         else:
             obj.matrix_world = world_mat
 
-        # Точечно пересчитываем наружные нормали только на мешах с вывернутыми подкомпонентами
-        if obj.name in ("Cube.002", "circle_legs"):
+        # Гарантированно выравниваем нормали замкнутых тел наружу (учитывает автокоррекцию glTF при det < 0)
+        if obj.name in ("Chairs", "Chairs.001", "Chairs.002", "Chairs.003", "Cube.002", "circle_legs", "Lamp"):
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             fixed_normals.append(f"{obj.name}(recalc)")
             changed = True
 
         if changed:
+            bm.normal_update()
             bm.to_mesh(obj.data)
         bm.free()
 
