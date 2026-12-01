@@ -379,6 +379,54 @@ def recreate_lights_and_world(scene, lights_json):
     log(f"Воссоздано источников света: {created}, Color Management={scene.view_settings.view_transform}")
 
 
+def fix_outward_normals_solid(bm, ensure_top_up=False, flat_shading=False):
+    """
+    Сшивает разорванные при экспорте glTF вершины (из-за flat shading / sharp_face),
+    выравнивает нормали связных компонент наружу и (для открытых снизу сидений стульев)
+    гарантирует, что верхняя горизонтальная грань смотрит строго вверх (+Z).
+    """
+    bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-4)
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    bm.normal_update()
+
+    if ensure_top_up:
+        # Обходим связные компоненты граней: если у открытой компоненты (сиденья)
+        # самая большая горизонтальная грань смотрит вниз (-Z), переворачиваем всю компоненту
+        visited = set()
+        for start_face in bm.faces:
+            if start_face in visited:
+                continue
+            comp = []
+            stack = [start_face]
+            visited.add(start_face)
+            has_boundary = False
+            while stack:
+                f = stack.pop()
+                comp.append(f)
+                for e in f.edges:
+                    if len(e.link_faces) == 1:
+                        has_boundary = True
+                    for nf in e.link_faces:
+                        if nf not in visited:
+                            visited.add(nf)
+                            stack.append(nf)
+            if has_boundary and comp:
+                horiz = [f for f in comp if abs(f.normal.z) > 0.7]
+                if horiz:
+                    top_face = max(horiz, key=lambda f: f.calc_area())
+                    if top_face.normal.z < 0.0:
+                        for f in comp:
+                            f.normal_flip()
+        bm.normal_update()
+
+    if flat_shading:
+        for f in bm.faces:
+            f.smooth = False
+
+
 def normalize_imported_meshes():
     """
     Применяет масштаб и проверяет знак объёма каждого твёрдого тела:
@@ -415,16 +463,26 @@ def normalize_imported_meshes():
         else:
             obj.matrix_world = world_mat
 
-        # Гарантированно выравниваем нормали замкнутых тел наружу (учитывает автокоррекцию glTF при det < 0)
+        # Сшиваем разорванные glTF-вершины и выравниваем нормали наружу (для сидений — строго вверх +Z)
         if obj.name in ("Chairs", "Chairs.001", "Chairs.002", "Chairs.003", "Cube.002", "circle_legs", "Lamp"):
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-            fixed_normals.append(f"{obj.name}(recalc)")
+            is_chair_wood = obj.name in ("Chairs.001", "Chairs.002")
+            fix_outward_normals_solid(bm, ensure_top_up=is_chair_wood, flat_shading=is_chair_wood)
+            fixed_normals.append(f"{obj.name}(weld+recalc)")
             changed = True
 
         if changed:
             bm.normal_update()
             bm.to_mesh(obj.data)
         bm.free()
+
+        # Очищаем кастомные split-нормали от импортёра glTF, иначе Cycles может
+        # продолжить шейдить стулья по старым вывернутым нормалям из source.glb
+        if changed and getattr(obj.data, "has_custom_normals", False):
+            try:
+                select_only([obj])
+                bpy.ops.mesh.customdata_custom_splitnormals_clear()
+            except Exception:
+                pass
 
         obj.data.validate(verbose=False)
         obj.data.update()
